@@ -33,20 +33,25 @@ pub struct FastDirEntry {
     pub is_symlink: bool,
 }
 
-/// Read-only private memory-mapped view of a regular file.
+/// Read-only private memory-mapped view of a regular file (or bounded read
+/// buffer on Windows to avoid `CreateFileMappingW` file locking).
 ///
-/// Automatically unmaps the region via `SYS_MUNMAP` on [`Drop`].
+/// Automatically unmaps the region via `SYS_MUNMAP` on [`Drop`] on Linux.
 pub struct MmapSlice {
+    #[cfg(not(windows))]
     ptr: *const u8,
+    #[cfg(not(windows))]
     len: usize,
+    #[cfg(windows)]
+    data: Vec<u8>,
 }
 
 /// Alias for [`MmapSlice`] providing a read-only memory-mapped file view.
 pub type MmapFile = MmapSlice;
 
-// SAFETY: `MmapSlice` owns an immutable `PROT_READ | MAP_PRIVATE` kernel mapping.
-// Its backing bytes are never mutated through `MmapSlice`, so sharing or transferring
-// the handle across threads is sound.
+// SAFETY: `MmapSlice` owns an immutable `PROT_READ | MAP_PRIVATE` kernel mapping
+// (or an owned `Vec<u8>` on Windows). Its backing bytes are never mutated through
+// `MmapSlice`, so sharing or transferring the handle across threads is sound.
 unsafe impl Send for MmapSlice {}
 // SAFETY: Shared references only expose `&[u8]` over a read-only private mapping.
 unsafe impl Sync for MmapSlice {}
@@ -56,19 +61,30 @@ impl Deref for MmapSlice {
 
     #[inline]
     fn deref(&self) -> &[u8] {
-        if self.len == 0 || self.ptr.is_null() {
-            return &[];
+        #[cfg(windows)]
+        {
+            &self.data
         }
-        // SAFETY: `self.ptr` was returned by a successful `SYS_MMAP` of `self.len`
-        // readable bytes and remains valid and immutable until `Drop`.
-        unsafe { core::slice::from_raw_parts(self.ptr, self.len) }
+        #[cfg(not(windows))]
+        {
+            if self.len == 0 || self.ptr.is_null() {
+                return &[];
+            }
+            // SAFETY: `self.ptr` was returned by a successful `SYS_MMAP` of `self.len`
+            // readable bytes and remains valid and immutable until `Drop`.
+            unsafe { core::slice::from_raw_parts(self.ptr, self.len) }
+        }
     }
 }
 
 impl fmt::Debug for MmapSlice {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        #[cfg(windows)]
+        let len = self.data.len();
+        #[cfg(not(windows))]
+        let len = self.len;
         f.debug_struct("MmapSlice")
-            .field("len", &self.len)
+            .field("len", &len)
             .finish_non_exhaustive()
     }
 }
@@ -984,27 +1000,66 @@ pub fn read_dir_fast(path: &Path) -> io::Result<Vec<FastDirEntry>> {
                 continue;
             }
             let ft = entry.file_type()?;
+            #[cfg(windows)]
+            let is_reparse = {
+                use std::os::windows::fs::MetadataExt as _;
+                ft.is_symlink()
+                    || std::fs::symlink_metadata(entry.path())
+                        .is_ok_and(|m| (m.file_attributes() & win32_fs::FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+            };
+            #[cfg(not(windows))]
+            let is_reparse = ft.is_symlink();
+
             entries.push(FastDirEntry {
                 name,
-                is_dir: ft.is_dir(),
-                is_file: ft.is_file(),
-                is_symlink: ft.is_symlink(),
+                is_dir: !is_reparse && ft.is_dir(),
+                is_file: !is_reparse && ft.is_file(),
+                is_symlink: is_reparse,
             });
         }
         Ok(entries)
     }
 }
 
-/// Maps a regular file read-only if `64 KiB <= len <= max_bytes` on Linux x86_64.
+/// Maps a regular file read-only if `64 KiB <= len <= max_bytes` on Linux x86_64,
+/// or performs a bounded read into an owned buffer on Windows (avoiding file locks).
 ///
 /// Returns `Ok(None)` if the file is not a regular file, is smaller than 64 KiB,
-/// is empty, exceeds `max_bytes`, or on non-Linux-x86_64 targets.
+/// is empty, or exceeds `max_bytes`.
 pub fn map_file_readonly(path: &Path, max_bytes: usize) -> io::Result<Option<MmapSlice>> {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     {
         linux_x86_64::map_file_readonly_linux(path, max_bytes)
     }
-    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    #[cfg(windows)]
+    {
+        use std::io::Read as _;
+        use std::os::windows::fs::MetadataExt as _;
+
+        let meta = match std::fs::symlink_metadata(path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        if !meta.file_type().is_file()
+            || (meta.file_attributes() & win32_fs::FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        {
+            return Ok(None);
+        }
+        let len_u64 = meta.len();
+        if len_u64 < MMAP_MIN_BYTES as u64 || len_u64 > max_bytes as u64 || len_u64 == 0 {
+            return Ok(None);
+        }
+        let file = std::fs::File::open(path)?;
+        let mut data = Vec::with_capacity(len_u64 as usize);
+        let mut bounded = file.take(max_bytes as u64 + 1);
+        bounded.read_to_end(&mut data)?;
+        if data.len() < MMAP_MIN_BYTES || data.len() > max_bytes {
+            return Ok(None);
+        }
+        Ok(Some(MmapSlice { data }))
+    }
+    #[cfg(not(any(all(target_os = "linux", target_arch = "x86_64"), windows)))]
     {
         let _ = (path, max_bytes, MMAP_MIN_BYTES);
         Ok(None)
@@ -1050,14 +1105,104 @@ mod linux_inotify {
     }
 }
 
-/// Non-blocking Linux `inotify` directory change watcher backed by raw libc
-/// syscall wrappers (zero external crate).
-///
-/// On non-Linux targets, acts as a safe no-op stub whose [`Self::drain_has_events`]
-/// conservatively returns `true`.
+#[cfg(windows)]
+mod win32_fs {
+    pub(super) const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    pub(super) const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    pub(super) const INVALID_HANDLE_VALUE: isize = -1;
+    pub(super) const WAIT_OBJECT_0: u32 = 0x0000_0000;
+
+    pub(super) const FILE_NOTIFY_CHANGE_FILE_NAME: u32 = 0x0000_0001;
+    pub(super) const FILE_NOTIFY_CHANGE_DIR_NAME: u32 = 0x0000_0002;
+    pub(super) const FILE_NOTIFY_CHANGE_ATTRIBUTES: u32 = 0x0000_0004;
+    pub(super) const FILE_NOTIFY_CHANGE_SIZE: u32 = 0x0000_0008;
+    pub(super) const FILE_NOTIFY_CHANGE_LAST_WRITE: u32 = 0x0000_0010;
+    pub(super) const WATCH_FILTER: u32 = FILE_NOTIFY_CHANGE_FILE_NAME
+        | FILE_NOTIFY_CHANGE_DIR_NAME
+        | FILE_NOTIFY_CHANGE_ATTRIBUTES
+        | FILE_NOTIFY_CHANGE_SIZE
+        | FILE_NOTIFY_CHANGE_LAST_WRITE;
+
+    #[repr(C)]
+    pub(super) struct FileTime {
+        pub dw_low_date_time: u32,
+        pub dw_high_date_time: u32,
+    }
+
+    #[repr(C)]
+    pub(super) struct ByHandleFileInformation {
+        pub dw_file_attributes: u32,
+        pub ft_creation_time: FileTime,
+        pub ft_last_access_time: FileTime,
+        pub ft_last_write_time: FileTime,
+        pub dw_volume_serial_number: u32,
+        pub n_file_size_high: u32,
+        pub n_file_size_low: u32,
+        pub n_number_of_links: u32,
+        pub n_file_index_high: u32,
+        pub n_file_index_low: u32,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        pub(super) fn GetFileInformationByHandle(
+            h_file: isize,
+            lp_file_information: *mut ByHandleFileInformation,
+        ) -> i32;
+        pub(super) fn FindFirstChangeNotificationW(
+            lp_path_name: *const u16,
+            b_watch_subtree: i32,
+            dw_notify_filter: u32,
+        ) -> isize;
+        pub(super) fn FindNextChangeNotification(h_change_handle: isize) -> i32;
+        pub(super) fn FindCloseChangeNotification(h_change_handle: isize) -> i32;
+        pub(super) fn WaitForSingleObject(h_handle: isize, dw_milliseconds: u32) -> u32;
+    }
+
+    pub(super) fn file_info(file: &std::fs::File) -> std::io::Result<ByHandleFileInformation> {
+        use std::os::windows::io::AsRawHandle as _;
+
+        let mut info = core::mem::MaybeUninit::<ByHandleFileInformation>::zeroed();
+        let handle = file.as_raw_handle() as isize;
+        // SAFETY: `handle` is an open file handle and `info` is valid writable storage.
+        if unsafe { GetFileInformationByHandle(handle, info.as_mut_ptr()) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `GetFileInformationByHandle` succeeded and initialized `info`.
+        Ok(unsafe { info.assume_init() })
+    }
+}
+
+/// Returns the hard-link count (`nlink`) of an open [`std::fs::File`].
+pub fn file_nlink(file: &std::fs::File) -> io::Result<u64> {
+    #[cfg(windows)]
+    {
+        let info = win32_fs::file_info(file)?;
+        Ok(u64::from(info.n_number_of_links))
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd as _;
+
+        let mut st = core::mem::MaybeUninit::<libc::stat>::zeroed();
+        // SAFETY: `file.as_raw_fd()` is an open descriptor and `st` is writable.
+        let ret = unsafe { libc::fstat(file.as_raw_fd(), st.as_mut_ptr()) };
+        if ret < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `fstat` succeeded and initialized `st`.
+        let st_init = unsafe { st.assume_init() };
+        Ok(st_init.st_nlink as u64)
+    }
+}
+
+/// Non-blocking directory change watcher backed by Linux `inotify` or Windows
+/// `FindFirstChangeNotificationW`.
 pub struct InotifyWatcher {
     #[cfg(target_os = "linux")]
     fd: AtomicI32,
+    #[cfg(windows)]
+    handles: std::sync::Mutex<Vec<isize>>,
 }
 
 impl fmt::Debug for InotifyWatcher {
@@ -1068,7 +1213,14 @@ impl fmt::Debug for InotifyWatcher {
                 .field("fd", &self.fd.load(Ordering::Relaxed))
                 .finish()
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(windows)]
+        {
+            let count = self.handles.lock().map(|g| g.len()).unwrap_or(0);
+            f.debug_struct("InotifyWatcher")
+                .field("handles", &count)
+                .finish()
+        }
+        #[cfg(not(any(target_os = "linux", windows)))]
         {
             f.debug_struct("InotifyWatcher").finish()
         }
@@ -1076,7 +1228,7 @@ impl fmt::Debug for InotifyWatcher {
 }
 
 impl InotifyWatcher {
-    /// Creates a new non-blocking, close-on-exec `inotify` watcher.
+    /// Creates a new non-blocking directory change watcher.
     pub fn new() -> io::Result<Self> {
         #[cfg(target_os = "linux")]
         {
@@ -1093,7 +1245,13 @@ impl InotifyWatcher {
                 fd: AtomicI32::new(fd),
             })
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(windows)]
+        {
+            Ok(Self {
+                handles: std::sync::Mutex::new(Vec::new()),
+            })
+        }
+        #[cfg(not(any(target_os = "linux", windows)))]
         {
             Ok(Self {})
         }
@@ -1128,17 +1286,45 @@ impl InotifyWatcher {
             }
             Ok(())
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStrExt as _;
+
+            let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+            if wide.contains(&0) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "watch path contains interior NUL",
+                ));
+            }
+            wide.push(0);
+            // SAFETY: `wide` is a NUL-terminated UTF-16 path string.
+            let handle = unsafe {
+                win32_fs::FindFirstChangeNotificationW(
+                    wide.as_ptr(),
+                    1,
+                    win32_fs::WATCH_FILTER,
+                )
+            };
+            if handle == 0 || handle == win32_fs::INVALID_HANDLE_VALUE {
+                return Err(io::Error::last_os_error());
+            }
+            let mut guard = self
+                .handles
+                .lock()
+                .map_err(|_| io::Error::other("InotifyWatcher mutex poisoned"))?;
+            guard.push(handle);
+            Ok(())
+        }
+        #[cfg(not(any(target_os = "linux", windows)))]
         {
             let _ = path;
             Ok(())
         }
     }
 
-    /// Drains all pending inotify events without blocking and returns `true` if
-    /// at least one event byte was read.
-    ///
-    /// On non-Linux targets, always returns `true` to conservatively invalidate caches.
+    /// Drains all pending change events without blocking and returns `true` if
+    /// at least one change notification was observed.
     #[must_use]
     pub fn drain_has_events(&self) -> bool {
         #[cfg(target_os = "linux")]
@@ -1173,7 +1359,28 @@ impl InotifyWatcher {
             }
             had_events
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(windows)]
+        {
+            let Ok(guard) = self.handles.lock() else {
+                return true;
+            };
+            if guard.is_empty() {
+                return false;
+            }
+            let mut had_events = false;
+            for &h in guard.iter() {
+                // SAFETY: `h` is a live change-notification handle owned by `self`.
+                while unsafe { win32_fs::WaitForSingleObject(h, 0) } == win32_fs::WAIT_OBJECT_0 {
+                    had_events = true;
+                    // SAFETY: Re-arming the notification handle after it signaled.
+                    if unsafe { win32_fs::FindNextChangeNotification(h) } == 0 {
+                        break;
+                    }
+                }
+            }
+            had_events
+        }
+        #[cfg(not(any(target_os = "linux", windows)))]
         {
             true
         }
@@ -1189,6 +1396,17 @@ impl Drop for InotifyWatcher {
                 // SAFETY: `fd` was obtained from `inotify_init1` and is closed at most once.
                 unsafe {
                     let _ = linux_inotify::close(fd);
+                }
+            }
+        }
+        #[cfg(windows)]
+        if let Ok(mut guard) = self.handles.lock() {
+            for h in guard.drain(..) {
+                if h != 0 && h != win32_fs::INVALID_HANDLE_VALUE {
+                    // SAFETY: `h` was obtained from `FindFirstChangeNotificationW`.
+                    unsafe {
+                        let _ = win32_fs::FindCloseChangeNotification(h);
+                    }
                 }
             }
         }
@@ -1468,14 +1686,200 @@ fn join_components_cstr(parts: &[&std::ffi::OsStr]) -> io::Result<std::ffi::CStr
     })
 }
 
+#[cfg(windows)]
+mod win_safedir {
+    use super::win32_fs;
+    use super::{POSIX_S_IFDIR, POSIX_S_IFLNK, POSIX_S_IFREG, SafeMetadata, file_nlink};
+    use std::io;
+    use std::os::windows::fs::MetadataExt as _;
+    use std::path::{Component, Path, PathBuf};
+    use std::time::UNIX_EPOCH;
+
+    fn is_dos_reserved_name(segment: &str) -> bool {
+        let stem = segment.split('.').next().unwrap_or(segment);
+        let upper = stem.to_ascii_uppercase();
+        matches!(
+            upper.as_str(),
+            "CON"
+                | "PRN"
+                | "AUX"
+                | "NUL"
+                | "COM1"
+                | "COM2"
+                | "COM3"
+                | "COM4"
+                | "COM5"
+                | "COM6"
+                | "COM7"
+                | "COM8"
+                | "COM9"
+                | "LPT1"
+                | "LPT2"
+                | "LPT3"
+                | "LPT4"
+                | "LPT5"
+                | "LPT6"
+                | "LPT7"
+                | "LPT8"
+                | "LPT9"
+        )
+    }
+
+    pub(super) fn validate_rel_components(rel: &Path) -> io::Result<Vec<String>> {
+        if rel.as_os_str().is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "relative path must not be empty",
+            ));
+        }
+        if rel.is_absolute() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "absolute path is not allowed inside SafeDir",
+            ));
+        }
+        let raw_lossy = rel.to_string_lossy();
+        if raw_lossy.contains('\0') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "path contains interior NUL byte",
+            ));
+        }
+
+        let mut comps = Vec::new();
+        for comp in rel.components() {
+            match comp {
+                Component::CurDir => {}
+                Component::Normal(seg) => {
+                    let s = seg.to_str().ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "path component is not valid UTF-8",
+                        )
+                    })?;
+                    if s.is_empty()
+                        || s.contains('\0')
+                        || s.contains(':')
+                        || s.contains('/')
+                        || s.contains('\\')
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "path component contains forbidden Windows characters or ADS",
+                        ));
+                    }
+                    if s.ends_with('.') || s.ends_with(' ') {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "path component must not end with trailing dot or space",
+                        ));
+                    }
+                    if is_dos_reserved_name(s) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "DOS reserved device name is not allowed inside SafeDir",
+                        ));
+                    }
+                    comps.push(s.to_owned());
+                }
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "path traversal or root/prefix component is not allowed inside SafeDir",
+                    ));
+                }
+            }
+        }
+        Ok(comps)
+    }
+
+    pub(super) fn assert_not_reparse(path: &Path) -> io::Result<std::fs::Metadata> {
+        let meta = std::fs::symlink_metadata(path)?;
+        if (meta.file_attributes() & win32_fs::FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "reparse point (symlink or junction) is not allowed inside SafeDir",
+            ));
+        }
+        Ok(meta)
+    }
+
+    pub(super) fn resolve_confined_path(
+        root: &Path,
+        comps: &[String],
+        check_leaf_reparse: bool,
+    ) -> io::Result<PathBuf> {
+        let mut cur = root.to_path_buf();
+        for (idx, seg) in comps.iter().enumerate() {
+            cur.push(seg);
+            let is_last = idx + 1 == comps.len();
+            if !is_last || check_leaf_reparse {
+                match std::fs::symlink_metadata(&cur) {
+                    Ok(meta) => {
+                        if (meta.file_attributes() & win32_fs::FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                "reparse point (symlink or junction) is not allowed inside SafeDir",
+                            ));
+                        }
+                    }
+                    Err(e) if is_last && e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        if !cur.starts_with(root) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "resolved path escaped SafeDir root",
+            ));
+        }
+        Ok(cur)
+    }
+
+    pub(super) fn meta_to_safe(path: &Path, meta: &std::fs::Metadata) -> SafeMetadata {
+        let is_reparse = (meta.file_attributes() & win32_fs::FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+        let mode = if is_reparse {
+            POSIX_S_IFLNK
+        } else if meta.is_dir() {
+            POSIX_S_IFDIR
+        } else if meta.is_file() {
+            POSIX_S_IFREG
+        } else {
+            0
+        };
+        let nlink = if !is_reparse && meta.is_file() {
+            std::fs::File::open(path)
+                .and_then(|f| file_nlink(&f))
+                .unwrap_or(1)
+        } else {
+            1
+        };
+        let mtime_nanos = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_nanos());
+        SafeMetadata {
+            size: meta.len(),
+            mtime_nanos,
+            nlink,
+            mode,
+        }
+    }
+}
+
 /// Capability-confined directory handle backed by raw Linux
-/// `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)`.
+/// `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)` on Unix and canonicalized
+/// root + component/reparse-point validation on Windows.
 ///
-/// Closes its owned directory file descriptor automatically on [`Drop`].
+/// Closes its owned directory file descriptor automatically on [`Drop`] on Unix.
 #[derive(Debug)]
 pub struct SafeDir {
     #[cfg(unix)]
     fd: std::os::unix::io::RawFd,
+    #[cfg(windows)]
+    root: std::path::PathBuf,
 }
 
 #[cfg(unix)]
@@ -1491,7 +1895,7 @@ impl Drop for SafeDir {
 }
 
 impl SafeDir {
-    /// Opens an existing ambient directory with `O_RDONLY | O_DIRECTORY | O_CLOEXEC`.
+    /// Opens an existing ambient directory with confinement.
     pub fn open_ambient_dir(path: &Path) -> io::Result<Self> {
         #[cfg(unix)]
         {
@@ -1528,17 +1932,35 @@ impl SafeDir {
             };
             Ok(Self { fd })
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            if path.as_os_str().is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "directory path must not be empty",
+                ));
+            }
+            let meta = win_safedir::assert_not_reparse(path)?;
+            if !meta.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotADirectory,
+                    "SafeDir root must be a directory",
+                ));
+            }
+            let root = std::fs::canonicalize(path)?;
+            Ok(Self { root })
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = path;
             Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                "SafeDir requires a Unix target",
+                "SafeDir requires a Unix or Windows target",
             ))
         }
     }
 
-    /// Duplicates the underlying directory file descriptor with `F_DUPFD_CLOEXEC`.
+    /// Duplicates the underlying directory handle.
     pub fn try_clone(&self) -> io::Result<Self> {
         #[cfg(unix)]
         {
@@ -1556,54 +1978,73 @@ impl SafeDir {
             };
             Ok(Self { fd: new_fd })
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            Ok(Self {
+                root: self.root.clone(),
+            })
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                "SafeDir requires a Unix target",
+                "SafeDir requires a Unix or Windows target",
             ))
         }
     }
 
-    /// Opens a file read-only beneath this directory via `openat2` with
-    /// `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS` (`O_RDONLY | O_CLOEXEC`).
-    ///
-    /// Rejects empty, absolute, `..`, and interior-NUL paths with `InvalidInput`.
+    /// Opens a file read-only beneath this directory, rejecting traversal and
+    /// symlinks/reparse points.
     pub fn open_file(&self, rel: &Path) -> io::Result<std::fs::File> {
         #[cfg(unix)]
         {
             self.open_with_flags(rel, libc::O_RDONLY | libc::O_CLOEXEC, 0)
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+
+            let comps = win_safedir::validate_rel_components(rel)?;
+            if comps.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "cannot open directory root as file",
+                ));
+            }
+            let target = win_safedir::resolve_confined_path(&self.root, &comps, true)?;
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(win32_fs::FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(&target)?;
+            let info = win32_fs::file_info(&file)?;
+            if (info.dw_file_attributes & win32_fs::FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "reparse point (symlink or junction) is not allowed inside SafeDir",
+                ));
+            }
+            Ok(file)
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = rel;
             Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                "SafeDir requires a Unix target",
+                "SafeDir requires a Unix or Windows target",
             ))
         }
     }
 
     /// Opens or creates a file beneath this directory via `openat2` with
     /// `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`.
+    #[cfg(unix)]
     pub fn open_with_flags(&self, rel: &Path, flags: i32, mode: u32) -> io::Result<std::fs::File> {
-        #[cfg(unix)]
-        {
-            use std::os::unix::io::FromRawFd;
+        use std::os::unix::io::FromRawFd;
 
-            let c_path = validate_rel_cpath(rel)?;
-            let fd = open_confined_fd(self.fd, &c_path, flags, mode)?;
-            // SAFETY: `fd` is a freshly opened owned file descriptor returned by the kernel.
-            Ok(unsafe { std::fs::File::from_raw_fd(fd) })
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = (rel, flags, mode);
-            Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "SafeDir requires a Unix target",
-            ))
-        }
+        let c_path = validate_rel_cpath(rel)?;
+        let fd = open_confined_fd(self.fd, &c_path, flags, mode)?;
+        // SAFETY: `fd` is a freshly opened owned file descriptor returned by the kernel.
+        Ok(unsafe { std::fs::File::from_raw_fd(fd) })
     }
 
     /// Opens the confined parent directory of `rel` (if any) via `openat2` and returns
@@ -1709,18 +2150,28 @@ impl SafeDir {
             let st_init = unsafe { st.assume_init() };
             Ok(stat_to_safe_metadata(&st_init))
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            let comps = win_safedir::validate_rel_components(rel)?;
+            if comps.is_empty() {
+                let meta = win_safedir::assert_not_reparse(&self.root)?;
+                return Ok(win_safedir::meta_to_safe(&self.root, &meta));
+            }
+            let target = win_safedir::resolve_confined_path(&self.root, &comps, false)?;
+            let meta = std::fs::symlink_metadata(&target)?;
+            Ok(win_safedir::meta_to_safe(&target, &meta))
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = rel;
             Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                "SafeDir requires a Unix target",
+                "SafeDir requires a Unix or Windows target",
             ))
         }
     }
 
-    /// Recursively creates directories for `rel` by creating each component via `mkdirat`
-    /// and stepping into it via `openat2(O_RDONLY | O_DIRECTORY | O_CLOEXEC, RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)`.
+    /// Recursively creates directories for `rel` beneath this directory.
     pub fn create_dir_all(&self, rel: &Path) -> io::Result<()> {
         #[cfg(unix)]
         {
@@ -1769,18 +2220,51 @@ impl SafeDir {
             drop(owned_guard);
             Ok(())
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt as _;
+
+            let comps = win_safedir::validate_rel_components(rel)?;
+            if comps.is_empty() {
+                return Ok(());
+            }
+            let mut cur = self.root.clone();
+            for seg in comps {
+                cur.push(&seg);
+                match std::fs::symlink_metadata(&cur) {
+                    Ok(meta) => {
+                        if (meta.file_attributes() & win32_fs::FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                "reparse point (symlink or junction) is not allowed inside SafeDir",
+                            ));
+                        }
+                        if !meta.is_dir() {
+                            return Err(io::Error::new(
+                                io::ErrorKind::AlreadyExists,
+                                "path component exists and is not a directory",
+                            ));
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                        std::fs::create_dir(&cur)?;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok(())
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = rel;
             Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                "SafeDir requires a Unix target",
+                "SafeDir requires a Unix or Windows target",
             ))
         }
     }
 
-    /// Removes a file beneath this directory by opening its parent via `openat2` and
-    /// calling `unlinkat(parent_fd, leaf, 0)`.
+    /// Removes a file beneath this directory.
     pub fn remove_file(&self, rel: &Path) -> io::Result<()> {
         #[cfg(unix)]
         {
@@ -1798,18 +2282,29 @@ impl SafeDir {
                 return Ok(());
             }
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            let comps = win_safedir::validate_rel_components(rel)?;
+            if comps.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "cannot remove SafeDir root",
+                ));
+            }
+            let target = win_safedir::resolve_confined_path(&self.root, &comps, true)?;
+            std::fs::remove_file(target)
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = rel;
             Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                "SafeDir requires a Unix target",
+                "SafeDir requires a Unix or Windows target",
             ))
         }
     }
 
-    /// Removes an empty directory beneath this directory by opening its parent via `openat2`
-    /// and calling `unlinkat(parent_fd, leaf, AT_REMOVEDIR)`.
+    /// Removes an empty directory beneath this directory.
     pub fn remove_dir(&self, rel: &Path) -> io::Result<()> {
         #[cfg(unix)]
         {
@@ -1828,18 +2323,29 @@ impl SafeDir {
                 return Ok(());
             }
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            let comps = win_safedir::validate_rel_components(rel)?;
+            if comps.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "cannot remove SafeDir root",
+                ));
+            }
+            let target = win_safedir::resolve_confined_path(&self.root, &comps, true)?;
+            std::fs::remove_dir(target)
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = rel;
             Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                "SafeDir requires a Unix target",
+                "SafeDir requires a Unix or Windows target",
             ))
         }
     }
 
-    /// Atomically renames `from` to `to` beneath this directory by opening both parents
-    /// via `openat2` and calling `renameat`.
+    /// Atomically renames `from` to `to` beneath this directory.
     pub fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
         #[cfg(unix)]
         {
@@ -1866,12 +2372,26 @@ impl SafeDir {
                 return Ok(());
             }
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            let from_comps = win_safedir::validate_rel_components(from)?;
+            let to_comps = win_safedir::validate_rel_components(to)?;
+            if from_comps.is_empty() || to_comps.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "rename paths must refer to entries beneath SafeDir",
+                ));
+            }
+            let from_path = win_safedir::resolve_confined_path(&self.root, &from_comps, true)?;
+            let to_path = win_safedir::resolve_confined_path(&self.root, &to_comps, true)?;
+            std::fs::rename(from_path, to_path)
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = (from, to);
             Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                "SafeDir requires a Unix target",
+                "SafeDir requires a Unix or Windows target",
             ))
         }
     }
@@ -1886,8 +2406,7 @@ impl SafeDir {
         Ok(buf)
     }
 
-    /// Atomically writes `data` to `rel` by creating `temp_rel` with
-    /// `O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC` (mode `0o600`), calling `sync_all`,
+    /// Atomically writes `data` to `rel` by creating `temp_rel`, calling `sync_all`,
     /// and renaming `temp_rel` onto `rel`.
     pub fn write_atomic(&self, rel: &Path, temp_rel: &Path, data: &[u8]) -> io::Result<()> {
         #[cfg(unix)]
@@ -1911,12 +2430,44 @@ impl SafeDir {
             }
             Ok(())
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            use std::io::Write;
+
+            let temp_comps = win_safedir::validate_rel_components(temp_rel)?;
+            let rel_comps = win_safedir::validate_rel_components(rel)?;
+            if temp_comps.is_empty() || rel_comps.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "write_atomic paths must refer to files beneath SafeDir",
+                ));
+            }
+            let temp_path = win_safedir::resolve_confined_path(&self.root, &temp_comps, true)?;
+            let rel_path = win_safedir::resolve_confined_path(&self.root, &rel_comps, true)?;
+
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&temp_path)?;
+            if let Err(err) = file.write_all(data).and_then(|()| file.sync_all()) {
+                drop(file);
+                let _ = std::fs::remove_file(&temp_path);
+                return Err(err);
+            }
+            drop(file);
+            if let Err(err) = std::fs::rename(&temp_path, &rel_path) {
+                let _ = std::fs::remove_file(&temp_path);
+                return Err(err);
+            }
+            Ok(())
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = (rel, temp_rel, data);
             Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                "SafeDir requires a Unix target",
+                "SafeDir requires a Unix or Windows target",
             ))
         }
     }
@@ -2408,7 +2959,7 @@ mod tests {
         let dbg = format!("{watcher:?}");
         assert!(dbg.contains("InotifyWatcher"));
 
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         {
             assert!(!watcher.drain_has_events());
 
@@ -2417,7 +2968,7 @@ mod tests {
             assert!(!watcher.drain_has_events());
         }
 
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", windows)))]
         {
             assert!(watcher.drain_has_events());
         }
@@ -2541,15 +3092,15 @@ mod tests {
         std::fs::write(&big_path, &payload).unwrap();
 
         let mapped = map_file_readonly(&big_path, 256 * 1024).unwrap();
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        #[cfg(any(all(target_os = "linux", target_arch = "x86_64"), windows))]
         {
-            let slice = mapped.expect("100 KiB regular file should be mmap'd on Linux x86_64");
+            let slice = mapped.expect("100 KiB regular file should be loaded");
             assert_eq!(slice.len(), payload.len());
             assert_eq!(&*slice, payload.as_slice());
             let dbg = format!("{slice:?}");
             assert!(dbg.contains("MmapSlice"));
         }
-        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        #[cfg(not(any(all(target_os = "linux", target_arch = "x86_64"), windows)))]
         {
             assert!(mapped.is_none());
         }
@@ -2825,5 +3376,109 @@ mod tests {
                 assert_eq!(&actual[src_len..], &dst_init[src_len..]);
             }
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_safedir_rejects_ads_trailing_dot_space_dos_and_junctions() {
+        let outer = TempDir::new().unwrap();
+        let outside = outer.path().join("outside");
+        let confined = outer.path().join("confined");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::create_dir(&confined).unwrap();
+        std::fs::write(outside.join("secret.txt"), b"TOP_SECRET").unwrap();
+        std::fs::write(confined.join("ok.txt"), b"SAFE").unwrap();
+
+        let dir = SafeDir::open_ambient_dir(&confined).unwrap();
+        assert_eq!(dir.read_to_vec(Path::new("ok.txt")).unwrap(), b"SAFE");
+
+        // Reject .., ADS, trailing dot/space, DOS reserved names, and absolute/UNC paths.
+        for bad in [
+            "",
+            "..",
+            "../outside/secret.txt",
+            "foo::$DATA",
+            "ok.txt:ads",
+            ".env.",
+            "trailing_space ",
+            "CON",
+            "NUL.txt",
+            "COM1",
+            "lpt9.log",
+            r"C:\Windows\System32\drivers\etc\hosts",
+            r"\\server\share\file",
+        ] {
+            let err = dir.open_file(Path::new(bad)).unwrap_err();
+            assert_eq!(
+                err.kind(),
+                io::ErrorKind::InvalidInput,
+                "expected InvalidInput for {bad:?}, got {err:?}"
+            );
+        }
+
+        // Create an NTFS Directory Junction without admin rights via `mklink /J`.
+        let junction = confined.join("junc_escape");
+        let status = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &junction.to_string_lossy(),
+                &outside.to_string_lossy(),
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success(), "mklink /J must succeed on NTFS");
+
+        // Traversal through junction must be rejected.
+        assert!(dir.open_file(Path::new("junc_escape/secret.txt")).is_err());
+        assert!(dir.symlink_metadata(Path::new("junc_escape/secret.txt")).is_err());
+        assert!(dir.create_dir_all(Path::new("junc_escape/sub")).is_err());
+
+        // Leaf junction metadata reports is_symlink() == true, and read_dir_fast marks it is_symlink.
+        let jmeta = dir.symlink_metadata(Path::new("junc_escape")).unwrap();
+        assert!(jmeta.is_symlink());
+        let fast_entries = read_dir_fast(&confined).unwrap();
+        let jentry = fast_entries
+            .iter()
+            .find(|e| e.name == "junc_escape")
+            .expect("junction entry in read_dir_fast");
+        assert!(jentry.is_symlink);
+
+        // CRUD operations work cleanly on normal files/dirs.
+        dir.create_dir_all(Path::new("sub/a")).unwrap();
+        dir.write_atomic(
+            Path::new("sub/a/item.txt"),
+            Path::new("sub/a/item.tmp"),
+            b"payload",
+        )
+        .unwrap();
+        assert_eq!(dir.read_to_vec(Path::new("sub/a/item.txt")).unwrap(), b"payload");
+        dir.rename(Path::new("sub/a/item.txt"), Path::new("sub/moved.txt")).unwrap();
+        assert_eq!(dir.read_to_vec(Path::new("sub/moved.txt")).unwrap(), b"payload");
+        dir.remove_file(Path::new("sub/moved.txt")).unwrap();
+        dir.remove_dir(Path::new("sub/a")).unwrap();
+        dir.remove_dir(Path::new("sub")).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_file_nlink_and_safemetadata_detect_hardlink() {
+        let tmp = TempDir::new().unwrap();
+        let original = tmp.path().join("orig.txt");
+        let linked = tmp.path().join("link.txt");
+        std::fs::write(&original, b"hello nlink").unwrap();
+
+        let f1 = std::fs::File::open(&original).unwrap();
+        assert_eq!(file_nlink(&f1).unwrap(), 1);
+        drop(f1);
+
+        std::fs::hard_link(&original, &linked).unwrap();
+        let f2 = std::fs::File::open(&original).unwrap();
+        assert_eq!(file_nlink(&f2).unwrap(), 2);
+
+        let dir = SafeDir::open_ambient_dir(tmp.path()).unwrap();
+        let meta = dir.symlink_metadata(Path::new("orig.txt")).unwrap();
+        assert_eq!(meta.nlink(), 2);
     }
 }

@@ -2,7 +2,7 @@
 //! RFC 3339 timestamps, URL/query parsing & encoding, and RAII temporary files/directories.
 
 use std::fmt::Write as _;
-use std::io::{self, Read as _};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -18,15 +18,13 @@ const B64_URL_ALPHABET: &[u8; 64] =
 
 static FALLBACK_UUID_COUNTER: AtomicU64 = AtomicU64::new(1);
 
-/// Fills `buf` with cryptographically secure random bytes from `/dev/urandom`.
+/// Fills `buf` with cryptographically secure random bytes from the OS CSPRNG.
 pub fn csprng_fill(buf: &mut [u8]) -> Result<(), PcError> {
     if buf.is_empty() {
         return Ok(());
     }
-    let mut file = std::fs::File::open("/dev/urandom")
-        .map_err(|err| PcError::Internal(format!("failed to open /dev/urandom: {err}")))?;
-    file.read_exact(buf)
-        .map_err(|err| PcError::Internal(format!("failed to read /dev/urandom: {err}")))
+    pc_metal::csprng_fill(buf)
+        .map_err(|err| PcError::Internal(format!("failed to read OS CSPRNG: {err}")))
 }
 
 fn splitmix64(mut x: u64) -> u64 {
@@ -638,13 +636,12 @@ pub fn url_scheme_host_port(raw: &str) -> Option<(String, String, Option<u16>)> 
         let rest = &hostport[close + 1..];
         let port = if rest.is_empty() {
             None
-        } else if let Some(port_str) = rest.strip_prefix(':') {
+        } else {
+            let port_str = rest.strip_prefix(':')?;
             if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
                 return None;
             }
             Some(port_str.parse::<u16>().ok()?)
-        } else {
-            return None;
         };
         Some((scheme, host, port))
     } else {
