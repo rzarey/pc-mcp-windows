@@ -1005,9 +1005,11 @@ mod tests {
     }
 
     fn test_state(scope: ComputerScope, allowlist: Vec<String>) -> Arc<PcState> {
-        let mut cfg = PcConfig::default();
-        cfg.computer_scope = scope;
-        cfg.computer_app_allowlist = allowlist;
+        let cfg = PcConfig {
+            computer_scope: scope,
+            computer_app_allowlist: allowlist,
+            ..PcConfig::default()
+        };
         let store = Arc::new(StateStore::open_in_memory().expect("in-memory store"));
         let audit = Arc::new(AuditLogger::noop());
         Arc::new(PcState::new(cfg, store, audit))

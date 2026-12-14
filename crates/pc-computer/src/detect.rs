@@ -170,7 +170,7 @@ pub fn detect_display() -> DisplayInfo {
             if let Some((w, h, s)) = probe_kscreen_doctor() {
                 width_px = w;
                 height_px = h;
-                if s >= 0.5 && s <= 8.0 {
+                if (0.5..=8.0).contains(&s) {
                     scale_factor = s;
                 }
             }
@@ -340,7 +340,7 @@ impl CoordinateMapper {
     pub fn new(width_px: u32, height_px: u32, scale_factor: f64) -> Self {
         let safe_w = width_px.max(1);
         let safe_h = height_px.max(1);
-        let safe_scale = if scale_factor.is_finite() && scale_factor >= 0.5 && scale_factor <= 8.0 {
+        let safe_scale = if scale_factor.is_finite() && (0.5..=8.0).contains(&scale_factor) {
             scale_factor
         } else {
             1.0

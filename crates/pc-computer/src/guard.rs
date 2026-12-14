@@ -188,15 +188,10 @@ impl ComputerGuard {
         let cfg = self.state.config.load();
         let admin_addr = cfg.listen_admin.to_string().to_ascii_lowercase();
         let admin_localhost = format!("localhost:{}", cfg.listen_admin.port());
-        if app_lower.contains(&admin_addr)
+        app_lower.contains(&admin_addr)
             || title_lower.contains(&admin_addr)
             || app_lower.contains(&admin_localhost)
             || title_lower.contains(&admin_localhost)
-        {
-            return true;
-        }
-
-        false
     }
 
     /// Redacts title and marks `is_sensitive = true` if the window is hard-blocked.
