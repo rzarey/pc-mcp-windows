@@ -337,6 +337,17 @@ impl InputBackend for WindowsComputerUseUnavailable {
     }
 }
 
+/// Returns `Err` on Windows when `--enable-desktop` is requested, since Computer Use on Windows is planned for v2.
+pub fn check_desktop_supported(enable_desktop: bool) -> Result<(), PcError> {
+    #[cfg(windows)]
+    if enable_desktop {
+        return Err(windows_computer_use_error());
+    }
+    #[cfg(not(windows))]
+    let _ = enable_desktop;
+    Ok(())
+}
+
 impl ComputerEngine {
     /// Creates a new `ComputerEngine` with default Linux runtime adapters.
     #[cfg(not(windows))]
@@ -354,16 +365,11 @@ impl ComputerEngine {
         }
     }
 
-    /// Live Computer Use is refused on Windows in v1.
-    ///
-    /// `--enable-desktop` fails here. With the flag off, the engine still builds so the
-    /// MCP server can start, and any live desktop call returns the same error.
+    /// Creates a `ComputerEngine` on Windows v1 where live desktop tools return a friendly unavailable error.
     #[cfg(windows)]
-    pub fn new(state: Arc<PcState>) -> Result<Self, PcError> {
-        if state.current_config().enable_desktop {
-            return Err(windows_computer_use_error());
-        }
-        Ok(Self::with_backends(
+    #[must_use]
+    pub fn new(state: Arc<PcState>) -> Self {
+        Self::with_backends(
             state,
             DEFAULT_OBS_TTL,
             Arc::new(WindowsComputerUseUnavailable),
@@ -371,7 +377,7 @@ impl ComputerEngine {
             Arc::new(WindowsComputerUseUnavailable),
             Arc::new(WindowsComputerUseUnavailable),
             None,
-        ))
+        )
     }
 
     /// Creates a `ComputerEngine` with custom backends and optional display override (for testing).
@@ -1417,11 +1423,9 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_live_computer_use_is_unavailable_in_v1() {
-        let enabled = test_state(ComputerScope::Act, vec![]);
-        let mut cfg = enabled.current_config().as_ref().clone();
-        cfg.enable_desktop = true;
-        enabled.reload_config(cfg);
-        let err = ComputerEngine::new(Arc::clone(&enabled)).expect_err("enable_desktop");
+        crate::check_desktop_supported(false).expect("desktop disabled should succeed");
+        let err = crate::check_desktop_supported(true)
+            .expect_err("enable_desktop should fail on Windows");
         match err {
             PcError::Forbidden(msg) => {
                 assert!(msg.contains("Computer Use on Windows is not active in v1"));
@@ -1432,8 +1436,7 @@ mod tests {
             other => panic!("expected Forbidden, got {other}"),
         }
 
-        let engine = ComputerEngine::new(test_state(ComputerScope::Act, vec![]))
-            .expect("desktop disabled");
+        let engine = ComputerEngine::new(test_state(ComputerScope::Act, vec![]));
         let live = engine
             .desktop_list_windows(&test_caller(ComputerScope::Act, false))
             .expect_err("live backend");

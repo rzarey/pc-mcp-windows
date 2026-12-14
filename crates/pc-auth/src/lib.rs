@@ -235,8 +235,10 @@ mod tests {
     use std::net::Ipv4Addr;
 
     fn make_test_auth() -> AuthService {
-        let mut cfg = PcConfig::default();
-        cfg.public_origin = Some("https://pc.test.local".to_string());
+        let cfg = PcConfig {
+            public_origin: Some("https://pc.test.local".to_string()),
+            ..PcConfig::default()
+        };
         let store = Arc::new(StateStore::open_in_memory().unwrap());
         let audit = Arc::new(AuditLogger::noop());
         let state = Arc::new(PcState::new(cfg, store, audit));
