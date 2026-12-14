@@ -1,7 +1,9 @@
+#[cfg(unix)]
 use std::io::Read;
+#[cfg(unix)]
 use std::os::fd::{AsRawFd, RawFd};
-use std::path::Path;
-use std::process::{Command, Stdio};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -9,13 +11,97 @@ use pc_core::{MountMode, PcError, SecurityProfile};
 use regex_lite::Regex;
 use serde::{Deserialize, Serialize};
 
+/// Windows process, shell, Python, and Git variables copied into every allowlisted child.
+///
+/// `GIT_*` is matched by prefix in `apply_env_keys`, not only the two names listed here.
+pub const WINDOWS_CORE_ENV: &[&str] = &[
+    "SystemRoot",
+    "WINDIR",
+    "SystemDrive",
+    "COMSPEC",
+    "PATHEXT",
+    "TEMP",
+    "TMP",
+    "USERPROFILE",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "PROGRAMDATA",
+    "USERNAME",
+    "COMPUTERNAME",
+    "OS",
+    "PROCESSOR_ARCHITECTURE",
+    "NUMBER_OF_PROCESSORS",
+    "PSModulePath",
+    "CARGO_HOME",
+    "RUSTUP_HOME",
+    "PYTHONUTF8",
+    "PYTHONIOENCODING",
+    "GIT_EXEC_PATH",
+    "GIT_TEMPLATE_DIR",
+    "SSL_CERT_FILE",
+];
+
 /// Safe environment variable allowlist passed to spawned child processes.
-pub const SAFE_ENV_ALLOWLIST: &[&str] = &["PATH", "HOME", "LANG", "TERM", "USER"];
+pub const SAFE_ENV_ALLOWLIST: &[&str] = &[
+    "PATH",
+    "HOME",
+    "LANG",
+    "TERM",
+    "USER",
+    "SystemRoot",
+    "WINDIR",
+    "SystemDrive",
+    "COMSPEC",
+    "PATHEXT",
+    "TEMP",
+    "TMP",
+    "USERPROFILE",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "PROGRAMDATA",
+    "USERNAME",
+    "COMPUTERNAME",
+    "OS",
+    "PROCESSOR_ARCHITECTURE",
+    "NUMBER_OF_PROCESSORS",
+    "PSModulePath",
+    "CARGO_HOME",
+    "RUSTUP_HOME",
+    "PYTHONUTF8",
+    "PYTHONIOENCODING",
+    "GIT_EXEC_PATH",
+    "GIT_TEMPLATE_DIR",
+    "SSL_CERT_FILE",
+];
 
 /// Shell interpreters strictly blocked in Standard (and ReadOnly) security profiles.
+///
+/// Matching is case-insensitive and ignores one trailing `.exe`.
 const SHELL_INTERPRETERS: &[&str] = &[
-    "sh", "bash", "dash", "zsh", "fish", "ksh", "csh", "tcsh", "ash", "mksh", "pwsh", "cmd",
+    "sh",
+    "bash",
+    "dash",
+    "zsh",
+    "fish",
+    "ksh",
+    "csh",
+    "tcsh",
+    "ash",
+    "mksh",
+    "pwsh",
+    "pwsh.exe",
+    "cmd",
     "cmd.exe",
+    "powershell",
+    "powershell.exe",
+    "bash.exe",
+    "sh.exe",
+    "wsl",
+    "wsl.exe",
 ];
 
 /// Default wall-clock timeout for foreground command execution (seconds).
@@ -170,8 +256,7 @@ pub fn validate_program_allowlist(
         )));
     }
 
-    let lower = program.to_ascii_lowercase();
-    if profile <= SecurityProfile::Standard && SHELL_INTERPRETERS.contains(&lower.as_str()) {
+    if profile <= SecurityProfile::Standard && is_blocked_shell_interpreter(program) {
         return Err(PcError::Forbidden(format!(
             "shell interpreter '{program}' is forbidden in Standard security profile"
         )));
@@ -196,14 +281,82 @@ pub fn validate_program_allowlist(
     Ok(())
 }
 
-/// Clears the child environment and copies only the safe allowlist (`PATH`, `HOME`, `LANG`, `TERM`, `USER`).
+/// Clears the child environment and copies `SAFE_ENV_ALLOWLIST` plus any `GIT_*` variable.
 pub fn apply_safe_env(cmd: &mut Command) {
+    apply_env_keys(cmd, SAFE_ENV_ALLOWLIST);
+}
+
+/// Clears `cmd`'s environment, copies `keys`, then copies every parent `GIT_*` variable.
+pub(crate) fn apply_env_keys(cmd: &mut Command, keys: &[&str]) {
     cmd.env_clear();
-    for key in SAFE_ENV_ALLOWLIST {
+    for key in keys {
         if let Some(val) = std::env::var_os(key) {
+            cmd.env(*key, val);
+        }
+    }
+    for (key, val) in std::env::vars_os() {
+        if is_git_env_key(&key) {
             cmd.env(key, val);
         }
     }
+}
+
+fn is_git_env_key(key: &std::ffi::OsStr) -> bool {
+    let bytes = key.as_encoded_bytes();
+    bytes.len() >= 4 && bytes[..4].eq_ignore_ascii_case(b"GIT_")
+}
+
+fn shell_program_stem(program: &str) -> String {
+    let lower = program.to_ascii_lowercase();
+    match lower.strip_suffix(".exe") {
+        Some(stem) => stem.to_owned(),
+        None => lower,
+    }
+}
+
+fn is_blocked_shell_interpreter(program: &str) -> bool {
+    let stem = shell_program_stem(program);
+    SHELL_INTERPRETERS
+        .iter()
+        .any(|name| shell_program_stem(name) == stem)
+}
+
+/// `powershell.exe` under `%SystemRoot%`, or the bare name when that path is absent.
+#[cfg(windows)]
+pub(crate) fn powershell_executable() -> PathBuf {
+    let fallback = PathBuf::from("powershell.exe");
+    let Ok(root) = std::env::var("SystemRoot") else {
+        return fallback;
+    };
+    let full = PathBuf::from(root)
+        .join("System32")
+        .join("WindowsPowerShell")
+        .join("v1.0")
+        .join("powershell.exe");
+    if full.is_file() { full } else { fallback }
+}
+
+/// Stops `child` and every process it spawned.
+///
+/// On Windows, `Child::kill` is `TerminateProcess` and leaves grandchildren running,
+/// so `taskkill /T /F` runs first.
+pub(crate) fn kill_process_tree(child: &mut Child) {
+    #[cfg(windows)]
+    {
+        let pid = child.id().to_string();
+        let _ = Command::new("taskkill")
+            .args(["/PID", &pid, "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+}
+
+fn kill_and_wait(child: &mut Child) {
+    kill_process_tree(child);
+    let _ = child.wait();
 }
 
 /// Constructs a hardened `std::process::Command` directly from `(program, args)` with zero shell involvement.
@@ -221,6 +374,7 @@ pub fn build_safe_command(program: &str, args: &[String], workspace_dir: &Path) 
 /// Drains all currently available bytes from a non-blocking `Read` pipe into `captured`
 /// (up to `max_capture`, counting any excess in `dropped`).
 /// Returns `true` when the pipe has reached EOF or an unrecoverable read error.
+#[cfg(unix)]
 pub(crate) fn drain_nonblocking_bounded<R: Read>(
     reader: &mut R,
     captured: &mut Vec<u8>,
@@ -249,6 +403,7 @@ pub(crate) fn drain_nonblocking_bounded<R: Read>(
 }
 
 /// Computes remaining milliseconds until `deadline` clamped to `1..=i32::MAX`, or `None` if expired.
+#[cfg(unix)]
 pub(crate) fn remaining_timeout_ms(deadline: Instant) -> Option<i32> {
     let rem = deadline.checked_duration_since(Instant::now())?;
     if rem.is_zero() {
@@ -258,41 +413,51 @@ pub(crate) fn remaining_timeout_ms(deadline: Instant) -> Option<i32> {
     Some(i32::try_from(ms).unwrap_or(i32::MAX).max(1))
 }
 
-/// Executes a pre-configured `Command` with a hard wall-clock timeout, bounded non-blocking pipe
-/// capture via `pc_metal::epoll_rt::poll_two_fds`, head+tail compaction, and post-execution secret
-/// redaction.
-pub(crate) fn execute_bounded_command(
-    mut cmd: Command,
-    timeout_secs: u64,
-    max_output_bytes: usize,
-) -> Result<RawExecOutcome, PcError> {
-    let clamped_timeout = timeout_secs.clamp(1, MAX_TIMEOUT_SECS);
-    let clamped_budget = max_output_bytes.clamp(256, MAX_CALLER_OUTPUT_BYTES);
-    let started = Instant::now();
-    let deadline = started + Duration::from_secs(clamped_timeout);
+/// Raw stdout/stderr captured from a child before compaction and redaction.
+pub(crate) struct ChildCapture {
+    pub raw_stdout: Vec<u8>,
+    pub raw_stderr: Vec<u8>,
+    pub dropped_stdout: usize,
+    pub dropped_stderr: usize,
+    pub timed_out: bool,
+    pub exit_code: Option<i32>,
+}
 
-    let mut child = cmd.spawn().map_err(|err| {
-        if err.kind() == std::io::ErrorKind::NotFound {
-            PcError::NotFound(format!("executable not found: {err}"))
-        } else {
-            PcError::Internal(format!("failed to spawn command: {err}"))
-        }
-    })?;
+/// Reads piped stdout/stderr until EOF or `deadline`, then waits for `child`.
+///
+/// Unix uses non-blocking `poll_two_fds`. Windows uses
+/// `pc_metal::epoll_rt::read_child_pipes_bounded` (two reader threads and `mpsc`).
+pub(crate) fn capture_child_output(
+    child: &mut Child,
+    deadline: Instant,
+) -> Result<ChildCapture, PcError> {
+    #[cfg(unix)]
+    {
+        capture_child_output_unix(child, deadline)
+    }
+    #[cfg(windows)]
+    {
+        capture_child_output_windows(child, deadline)
+    }
+}
 
+#[cfg(unix)]
+fn capture_child_output_unix(
+    child: &mut Child,
+    deadline: Instant,
+) -> Result<ChildCapture, PcError> {
     let mut stdout_pipe = child.stdout.take();
     let mut stderr_pipe = child.stderr.take();
 
     if let Some(ref pipe) = stdout_pipe {
         pc_metal::epoll_rt::set_nonblocking(pipe.as_raw_fd(), true).map_err(|err| {
-            let _ = child.kill();
-            let _ = child.wait();
+            kill_and_wait(child);
             PcError::Internal(format!("failed to set stdout nonblocking: {err}"))
         })?;
     }
     if let Some(ref pipe) = stderr_pipe {
         pc_metal::epoll_rt::set_nonblocking(pipe.as_raw_fd(), true).map_err(|err| {
-            let _ = child.kill();
-            let _ = child.wait();
+            kill_and_wait(child);
             PcError::Internal(format!("failed to set stderr nonblocking: {err}"))
         })?;
     }
@@ -306,8 +471,7 @@ pub(crate) fn execute_bounded_command(
     while stdout_pipe.is_some() || stderr_pipe.is_some() {
         let Some(rem_ms) = remaining_timeout_ms(deadline) else {
             timed_out = true;
-            let _ = child.kill();
-            let _ = child.wait();
+            kill_and_wait(child);
             break;
         };
 
@@ -342,15 +506,13 @@ pub(crate) fn execute_bounded_command(
                 }
                 if !out_ready && !err_ready && Instant::now() >= deadline {
                     timed_out = true;
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    kill_and_wait(child);
                     break;
                 }
             }
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(err) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_and_wait(child);
                 return Err(PcError::Internal(format!(
                     "failed polling child process pipes: {err}"
                 )));
@@ -358,46 +520,139 @@ pub(crate) fn execute_bounded_command(
         }
     }
 
-    let exit_code = if timed_out {
-        None
+    let (timed_out, exit_code) = if timed_out {
+        (true, None)
     } else {
-        loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break status.code(),
-                Ok(None) => {
-                    if Instant::now() >= deadline {
-                        timed_out = true;
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        break None;
-                    }
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-                Err(err) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(PcError::Internal(format!(
-                        "failed waiting for child process: {err}"
-                    )));
-                }
-            }
+        match wait_child_until(child, deadline)? {
+            WaitedChild::Exited(code) => (false, code),
+            WaitedChild::TimedOut => (true, None),
         }
     };
 
-    let stdout_str = String::from_utf8_lossy(&raw_stdout);
-    let stderr_str = String::from_utf8_lossy(&raw_stderr);
+    Ok(ChildCapture {
+        raw_stdout,
+        raw_stderr,
+        dropped_stdout,
+        dropped_stderr,
+        timed_out,
+        exit_code,
+    })
+}
+
+#[cfg(windows)]
+fn capture_child_output_windows(
+    child: &mut Child,
+    deadline: Instant,
+) -> Result<ChildCapture, PcError> {
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let timeout = deadline.saturating_duration_since(Instant::now());
+    let read = pc_metal::epoll_rt::read_child_pipes_bounded(
+        stdout_pipe,
+        stderr_pipe,
+        MAX_CAPTURE_BYTES,
+        timeout,
+    );
+    let (raw_stdout, raw_stderr, pipes_timed_out) = match read {
+        Ok(captured) => captured,
+        Err(err) => {
+            kill_and_wait(child);
+            return Err(PcError::Internal(format!(
+                "failed reading child process pipes: {err}"
+            )));
+        }
+    };
+
+    if pipes_timed_out {
+        kill_and_wait(child);
+        return Ok(ChildCapture {
+            raw_stdout,
+            raw_stderr,
+            dropped_stdout: 0,
+            dropped_stderr: 0,
+            timed_out: true,
+            exit_code: None,
+        });
+    }
+
+    let (timed_out, exit_code) = match wait_child_until(child, deadline)? {
+        WaitedChild::Exited(code) => (false, code),
+        WaitedChild::TimedOut => (true, None),
+    };
+    Ok(ChildCapture {
+        raw_stdout,
+        raw_stderr,
+        dropped_stdout: 0,
+        dropped_stderr: 0,
+        timed_out,
+        exit_code,
+    })
+}
+
+enum WaitedChild {
+    Exited(Option<i32>),
+    TimedOut,
+}
+
+fn wait_child_until(child: &mut Child, deadline: Instant) -> Result<WaitedChild, PcError> {
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(WaitedChild::Exited(status.code())),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    kill_and_wait(child);
+                    return Ok(WaitedChild::TimedOut);
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(err) => {
+                kill_and_wait(child);
+                return Err(PcError::Internal(format!(
+                    "failed waiting for child process: {err}"
+                )));
+            }
+        }
+    }
+}
+
+/// Executes a pre-configured `Command` with a hard wall-clock timeout, bounded pipe
+/// capture, head+tail compaction, and post-execution secret redaction.
+pub(crate) fn execute_bounded_command(
+    mut cmd: Command,
+    timeout_secs: u64,
+    max_output_bytes: usize,
+) -> Result<RawExecOutcome, PcError> {
+    let clamped_timeout = timeout_secs.clamp(1, MAX_TIMEOUT_SECS);
+    let clamped_budget = max_output_bytes.clamp(256, MAX_CALLER_OUTPUT_BYTES);
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(clamped_timeout);
+
+    let mut child = cmd.spawn().map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            PcError::NotFound(format!("executable not found: {err}"))
+        } else {
+            PcError::Internal(format!("failed to spawn command: {err}"))
+        }
+    })?;
+
+    let captured = capture_child_output(&mut child, deadline)?;
+
+    let stdout_str = String::from_utf8_lossy(&captured.raw_stdout);
+    let stderr_str = String::from_utf8_lossy(&captured.raw_stderr);
 
     let redacted_stdout = redact_secrets(&stdout_str);
     let redacted_stderr = redact_secrets(&stderr_str);
 
-    let compacted_stdout = compact_output(&redacted_stdout, clamped_budget, dropped_stdout);
-    let compacted_stderr = compact_output(&redacted_stderr, clamped_budget, dropped_stderr);
+    let compacted_stdout =
+        compact_output(&redacted_stdout, clamped_budget, captured.dropped_stdout);
+    let compacted_stderr =
+        compact_output(&redacted_stderr, clamped_budget, captured.dropped_stderr);
 
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
     Ok(RawExecOutcome {
-        exit_code,
-        timed_out,
+        exit_code: captured.exit_code,
+        timed_out: captured.timed_out,
         duration_ms,
         stdout: compacted_stdout.text,
         stderr: compacted_stderr.text,
@@ -618,12 +873,8 @@ mod tests {
         assert!(matches!(res, Err(PcError::Forbidden(_))));
 
         // Path traversal / absolute path is rejected even if basename matches
-        let res = validate_program_allowlist(
-            "/usr/bin/git",
-            &[],
-            &allowlist,
-            SecurityProfile::Standard,
-        );
+        let res =
+            validate_program_allowlist("/usr/bin/git", &[], &allowlist, SecurityProfile::Standard);
         assert!(matches!(res, Err(PcError::Forbidden(_))));
 
         let res = validate_program_allowlist("./cargo", &[], &allowlist, SecurityProfile::Standard);
@@ -703,21 +954,110 @@ mod tests {
         assert!(matches!(res_profile, Err(PcError::Forbidden(_))));
     }
 
+    fn trim_stream(text: &str) -> &str {
+        text.trim_end_matches(['\r', '\n'])
+    }
+
+    #[cfg(unix)]
+    fn literal_print_command(dir: &Path, arg: &str) -> Command {
+        build_safe_command("echo", &[arg.to_owned()], dir)
+    }
+
+    #[cfg(windows)]
+    fn literal_print_command(dir: &Path, arg: &str) -> Command {
+        let script = dir.join("echo-arg.js");
+        std::fs::write(&script, "WScript.Stdout.Write(WScript.Arguments(0));\r\n").unwrap();
+        let cscript = std::env::var("SystemRoot")
+            .map(|root| PathBuf::from(root).join("System32").join("cscript.exe"))
+            .unwrap_or_else(|_| PathBuf::from("cscript.exe"));
+        build_safe_command(
+            &cscript.to_string_lossy(),
+            &[
+                "//nologo".to_owned(),
+                script.to_string_lossy().into_owned(),
+                arg.to_owned(),
+            ],
+            dir,
+        )
+    }
+
     #[test]
     fn shell_metacharacters_are_passed_literally_without_shell() {
         let dir = pc_core::util::TempDir::new().unwrap();
-        let dangerous_arg = "hello; echo INJECTED && $(uname -a) | cat `id` > /tmp/should_not_exist";
-        let args = vec![dangerous_arg.to_owned()];
+        let dangerous_arg =
+            "hello; echo INJECTED && $(uname -a) | cat `id` > /tmp/should_not_exist";
 
-        let cmd = build_safe_command("echo", &args, dir.path());
-        let outcome = execute_bounded_command(cmd, 10, 4096).unwrap();
+        let cmd = literal_print_command(dir.path(), dangerous_arg);
+        let outcome = execute_bounded_command(cmd, 20, 4096).unwrap();
 
-        assert!(!outcome.timed_out);
-        assert_eq!(outcome.exit_code, Some(0));
-        // Because Command::new("echo").args(argv) bypasses /bin/sh, the metacharacters
-        // are echoed verbatim as a single literal string rather than executed.
-        assert_eq!(outcome.stdout.trim_end_matches('\n'), dangerous_arg);
-        assert!(outcome.stderr.is_empty());
+        assert!(!outcome.timed_out, "stderr={}", outcome.stderr);
+        assert_eq!(outcome.exit_code, Some(0), "stderr={}", outcome.stderr);
+        // argv is passed to the program directly, so shell metacharacters stay literal.
+        assert_eq!(trim_stream(&outcome.stdout), dangerous_arg);
+        assert!(outcome.stderr.is_empty(), "stderr={}", outcome.stderr);
+    }
+
+    #[test]
+    fn allowlists_include_windows_core_env() {
+        for key in WINDOWS_CORE_ENV {
+            assert!(
+                SAFE_ENV_ALLOWLIST
+                    .iter()
+                    .any(|listed| listed.eq_ignore_ascii_case(key)),
+                "{key} missing from SAFE_ENV_ALLOWLIST"
+            );
+        }
+    }
+
+    #[test]
+    fn standard_mode_blocks_windows_shells_with_and_without_exe() {
+        let names = [
+            "powershell",
+            "powershell.exe",
+            "PowerShell.EXE",
+            "pwsh.exe",
+            "bash.exe",
+            "sh.exe",
+            "wsl",
+            "wsl.exe",
+            "WSL",
+        ];
+        let mut allowlist = default_allowlist();
+        for name in names {
+            allowlist.push(name.to_owned());
+            let res = validate_program_allowlist(name, &[], &allowlist, SecurityProfile::Standard);
+            assert!(
+                matches!(res, Err(PcError::Forbidden(_))),
+                "{name} should be forbidden, got {res:?}"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn safe_env_forwards_windows_core_variables() {
+        let dir = pc_core::util::TempDir::new().unwrap();
+        let ps = powershell_executable();
+        let cmd = build_safe_command(
+            &ps.to_string_lossy(),
+            &[
+                "-NoProfile".to_owned(),
+                "-NonInteractive".to_owned(),
+                "-Command".to_owned(),
+                "Write-Output $env:SystemRoot; Write-Output $env:COMSPEC; Write-Output $env:TEMP; Write-Output $env:USERPROFILE".to_owned(),
+            ],
+            dir.path(),
+        );
+        let outcome = execute_bounded_command(cmd, 30, 8192).unwrap();
+        assert_eq!(outcome.exit_code, Some(0), "stderr={}", outcome.stderr);
+        for key in ["SystemRoot", "COMSPEC", "TEMP", "USERPROFILE"] {
+            let value = std::env::var(key).unwrap_or_default();
+            assert!(
+                !value.is_empty() && outcome.stdout.contains(&value),
+                "{key}={value} missing from stdout {}",
+                outcome.stdout
+            );
+        }
     }
 
     #[test]
@@ -760,19 +1100,23 @@ mod wildcard_tests {
     #[test]
     fn elevated_wildcard_allowlist_permits_arbitrary_programs_and_shells() {
         let allowlist = vec!["*".to_owned()];
-        assert!(validate_program_allowlist(
-            "bash",
-            &["-c".to_owned(), "echo ok".to_owned()],
-            &allowlist,
-            SecurityProfile::Elevated
-        )
-        .is_ok());
-        assert!(validate_program_allowlist(
-            "bash",
-            &["-c".to_owned(), "echo ok".to_owned()],
-            &allowlist,
-            SecurityProfile::Standard
-        )
-        .is_err());
+        assert!(
+            validate_program_allowlist(
+                "bash",
+                &["-c".to_owned(), "echo ok".to_owned()],
+                &allowlist,
+                SecurityProfile::Elevated
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_program_allowlist(
+                "bash",
+                &["-c".to_owned(), "echo ok".to_owned()],
+                &allowlist,
+                SecurityProfile::Standard
+            )
+            .is_err()
+        );
     }
 }

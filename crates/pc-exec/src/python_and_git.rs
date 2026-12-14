@@ -1,4 +1,5 @@
 use std::io::{BufRead, BufReader, Write};
+#[cfg(unix)]
 use std::os::fd::{AsRawFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
@@ -9,10 +10,11 @@ use pc_core::{MountMode, PcError, SecurityProfile};
 use serde::{Deserialize, Serialize};
 
 use crate::ExecRunResponse;
+#[cfg(unix)]
+use crate::runner::remaining_timeout_ms;
 use crate::runner::{
     DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_TIMEOUT_SECS, MAX_CALLER_OUTPUT_BYTES, MAX_CAPTURE_BYTES,
-    MAX_TIMEOUT_SECS, compact_output, drain_nonblocking_bounded, redact_secrets,
-    remaining_timeout_ms,
+    MAX_TIMEOUT_SECS, apply_env_keys, capture_child_output, compact_output, redact_secrets,
 };
 use crate::shell::{resolve_shell_cwd, validate_shell_policy};
 
@@ -45,7 +47,57 @@ const PYTHON_ENV_ALLOWLIST: &[&str] = &[
     "XDG_RUNTIME_DIR",
     "DISPLAY",
     "WAYLAND_DISPLAY",
+    "SystemRoot",
+    "WINDIR",
+    "SystemDrive",
+    "COMSPEC",
+    "PATHEXT",
+    "TEMP",
+    "TMP",
+    "USERPROFILE",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "PROGRAMDATA",
+    "USERNAME",
+    "COMPUTERNAME",
+    "OS",
+    "PROCESSOR_ARCHITECTURE",
+    "NUMBER_OF_PROCESSORS",
+    "PSModulePath",
+    "CARGO_HOME",
+    "RUSTUP_HOME",
+    "PYTHONUTF8",
+    "PYTHONIOENCODING",
+    "GIT_EXEC_PATH",
+    "GIT_TEMPLATE_DIR",
+    "SSL_CERT_FILE",
 ];
+
+fn apply_python_child_env(cmd: &mut Command) {
+    apply_env_keys(cmd, PYTHON_ENV_ALLOWLIST);
+    cmd.env("PYTHONUNBUFFERED", "1");
+    cmd.env("PYTHONDONTWRITEBYTECODE", "1");
+    #[cfg(windows)]
+    {
+        if std::env::var_os("PYTHONUTF8").is_none() {
+            cmd.env("PYTHONUTF8", "1");
+        }
+        if std::env::var_os("PYTHONIOENCODING").is_none() {
+            cmd.env("PYTHONIOENCODING", "utf-8");
+        }
+        if let Some(path) = std::env::var_os("PATH") {
+            let filtered = std::env::split_paths(&path).filter(|dir| {
+                !dir.components()
+                    .any(|component| component.as_os_str().eq_ignore_ascii_case("WindowsApps"))
+            });
+            if let Ok(joined) = std::env::join_paths(filtered) {
+                cmd.env("PATH", joined);
+            }
+        }
+    }
+}
 
 /// Hard upper bound on a single JSON response line read from the warm Python worker.
 const MAX_WORKER_LINE_BYTES: usize = MAX_CAPTURE_BYTES * 6 + 64 * 1024;
@@ -100,17 +152,33 @@ fn default_elevated_profile() -> SecurityProfile {
     SecurityProfile::Elevated
 }
 
-#[derive(Debug)]
+#[cfg(windows)]
+enum PyLine {
+    Line(Vec<u8>),
+    End,
+}
+
 struct WarmPythonProcess {
     python_bin: PathBuf,
     child: Child,
     stdin: ChildStdin,
+    #[cfg(unix)]
     stdout: BufReader<ChildStdout>,
+    #[cfg(windows)]
+    lines: std::sync::mpsc::Receiver<PyLine>,
+}
+
+impl std::fmt::Debug for WarmPythonProcess {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WarmPythonProcess")
+            .field("python_bin", &self.python_bin)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Drop for WarmPythonProcess {
     fn drop(&mut self) {
-        let _ = self.child.kill();
+        crate::runner::kill_process_tree(&mut self.child);
         let _ = self.child.wait();
     }
 }
@@ -240,14 +308,7 @@ fn spawn_warm_python_process(
 ) -> Result<WarmPythonProcess, PcError> {
     let mut cmd = Command::new(python_bin);
     cmd.args(["-u", "-c", WARM_PYTHON_WORKER_SCRIPT]);
-    cmd.env_clear();
-    for key in PYTHON_ENV_ALLOWLIST {
-        if let Some(val) = std::env::var_os(key) {
-            cmd.env(key, val);
-        }
-    }
-    cmd.env("PYTHONUNBUFFERED", "1");
-    cmd.env("PYTHONDONTWRITEBYTECODE", "1");
+    apply_python_child_env(&mut cmd);
     cmd.current_dir(workdir);
     cmd.stdin(Stdio::piped());
     cmd.stdout(Stdio::piped());
@@ -265,18 +326,91 @@ fn spawn_warm_python_process(
         .take()
         .ok_or_else(|| PcError::Internal("failed to capture python stdout".to_owned()))?;
 
-    pc_metal::epoll_rt::set_nonblocking(stdout.as_raw_fd(), true).map_err(|err| {
-        let _ = child.kill();
-        let _ = child.wait();
-        PcError::Internal(format!("failed to set python stdout nonblocking: {err}"))
-    })?;
+    #[cfg(unix)]
+    {
+        pc_metal::epoll_rt::set_nonblocking(stdout.as_raw_fd(), true).map_err(|err| {
+            crate::runner::kill_process_tree(&mut child);
+            let _ = child.wait();
+            PcError::Internal(format!("failed to set python stdout nonblocking: {err}"))
+        })?;
+        return Ok(WarmPythonProcess {
+            python_bin: python_bin.to_path_buf(),
+            child,
+            stdin,
+            stdout: BufReader::new(stdout),
+        });
+    }
+    #[cfg(windows)]
+    {
+        Ok(WarmPythonProcess {
+            python_bin: python_bin.to_path_buf(),
+            child,
+            stdin,
+            lines: spawn_python_line_reader(stdout),
+        })
+    }
+}
 
-    Ok(WarmPythonProcess {
-        python_bin: python_bin.to_path_buf(),
-        child,
-        stdin,
-        stdout: BufReader::new(stdout),
-    })
+#[cfg(windows)]
+fn spawn_python_line_reader(stdout: ChildStdout) -> std::sync::mpsc::Receiver<PyLine> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _ = std::thread::Builder::new()
+        .name("pc-py-line".to_owned())
+        .spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            loop {
+                match read_capped_line(&mut reader, MAX_WORKER_LINE_BYTES) {
+                    Ok(Some(line)) => {
+                        if tx.send(PyLine::Line(line)).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(None) | Err(_) => {
+                        let _ = tx.send(PyLine::End);
+                        break;
+                    }
+                }
+            }
+        });
+    rx
+}
+
+#[cfg(windows)]
+fn read_capped_line<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> std::io::Result<Option<Vec<u8>>> {
+    let mut out = Vec::new();
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            if out.is_empty() {
+                return Ok(None);
+            }
+            return Ok(Some(out));
+        }
+        if let Some(pos) = available.iter().position(|&byte| byte == b'\n') {
+            let take = pos + 1;
+            if out.len().saturating_add(take) > max_bytes {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "python worker line exceeds cap",
+                ));
+            }
+            out.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            return Ok(Some(out));
+        }
+        let len = available.len();
+        if out.len().saturating_add(len) > max_bytes {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "python worker line exceeds cap",
+            ));
+        }
+        out.extend_from_slice(available);
+        reader.consume(len);
+    }
 }
 
 fn worker_round_trip(
@@ -289,13 +423,26 @@ fn worker_round_trip(
         .map_err(|_| RoundTripError::Io)?;
     proc.stdin.flush().map_err(|_| RoundTripError::Io)?;
 
-    let Some(line) = read_bounded_line(&mut proc.stdout, MAX_WORKER_LINE_BYTES, deadline)? else {
+    #[cfg(unix)]
+    let line = read_bounded_line(&mut proc.stdout, MAX_WORKER_LINE_BYTES, deadline)?;
+    #[cfg(windows)]
+    let line = match proc
+        .lines
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+    {
+        Ok(PyLine::Line(line)) => Some(line),
+        Ok(PyLine::End) => None,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => return Err(RoundTripError::TimedOut),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Err(RoundTripError::Io),
+    };
+    let Some(line) = line else {
         return Err(RoundTripError::Io);
     };
 
     serde_json::from_slice::<WorkerResponse>(&line).map_err(|_| RoundTripError::Protocol)
 }
 
+#[cfg(unix)]
 fn read_bounded_line(
     reader: &mut BufReader<ChildStdout>,
     max_bytes: usize,
@@ -465,12 +612,7 @@ pub fn build_git_command(args: &[String], workdir: &Path, readonly: bool) -> Com
         cmd.arg("--no-pager");
     }
     cmd.args(args);
-    cmd.env_clear();
-    for key in PYTHON_ENV_ALLOWLIST {
-        if let Some(val) = std::env::var_os(key) {
-            cmd.env(key, val);
-        }
-    }
+    apply_env_keys(&mut cmd, PYTHON_ENV_ALLOWLIST);
     cmd.env("GIT_TERMINAL_PROMPT", "0");
     cmd.current_dir(workdir);
     cmd.stdin(Stdio::null());
@@ -482,20 +624,76 @@ pub fn build_git_command(args: &[String], workdir: &Path, readonly: bool) -> Com
 /// Resolves the best Python interpreter for `workdir` / `workspace_root`, preferring a local `.venv`.
 #[must_use]
 pub fn resolve_python_bin(workdir: &Path, workspace_root: &Path) -> PathBuf {
-    let candidates = [
+    for candidate in venv_python_candidates(workdir, workspace_root) {
+        if candidate.is_file() && !is_python_stub(&candidate) {
+            return candidate;
+        }
+    }
+    #[cfg(windows)]
+    {
+        python_from_path(std::env::var_os("PATH").as_deref())
+            .unwrap_or_else(|| PathBuf::from("python.exe"))
+    }
+    #[cfg(unix)]
+    {
+        PathBuf::from("python3")
+    }
+}
+
+#[cfg(unix)]
+fn venv_python_candidates(workdir: &Path, workspace_root: &Path) -> [PathBuf; 6] {
+    [
         workdir.join(".venv").join("bin").join("python"),
         workdir.join(".venv").join("bin").join("python3"),
         workdir.join("venv").join("bin").join("python"),
         workspace_root.join(".venv").join("bin").join("python"),
         workspace_root.join(".venv").join("bin").join("python3"),
         workspace_root.join("venv").join("bin").join("python"),
-    ];
-    for candidate in candidates {
-        if candidate.is_file() {
-            return candidate;
+    ]
+}
+
+#[cfg(windows)]
+fn venv_python_candidates(workdir: &Path, workspace_root: &Path) -> [PathBuf; 4] {
+    [
+        workdir.join(".venv").join("Scripts").join("python.exe"),
+        workdir.join("venv").join("Scripts").join("python.exe"),
+        workspace_root
+            .join(".venv")
+            .join("Scripts")
+            .join("python.exe"),
+        workspace_root
+            .join("venv")
+            .join("Scripts")
+            .join("python.exe"),
+    ]
+}
+
+fn is_python_stub(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        let _ = path;
+        false
+    }
+    #[cfg(windows)]
+    {
+        path.components()
+            .any(|component| component.as_os_str().eq_ignore_ascii_case("WindowsApps"))
+            || std::fs::metadata(path).is_ok_and(|meta| meta.len() == 0)
+    }
+}
+
+#[cfg(windows)]
+fn python_from_path(path_os: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    let path_os = path_os?;
+    for dir in std::env::split_paths(path_os) {
+        for name in ["python.exe", "python"] {
+            let candidate = dir.join(name);
+            if candidate.is_file() && !is_python_stub(&candidate) {
+                return Some(candidate);
+            }
         }
     }
-    PathBuf::from("python3")
+    None
 }
 
 /// Executes a multi-line Python script via one-shot `stdin` (`<python> -`) with zero bash escaping.
@@ -617,14 +815,7 @@ fn execute_python_oneshot(
 ) -> Result<ExecRunResponse, PcError> {
     let mut cmd = Command::new(py_bin);
     cmd.arg("-");
-    cmd.env_clear();
-    for key in PYTHON_ENV_ALLOWLIST {
-        if let Some(val) = std::env::var_os(key) {
-            cmd.env(key, val);
-        }
-    }
-    cmd.env("PYTHONUNBUFFERED", "1");
-    cmd.env("PYTHONDONTWRITEBYTECODE", "1");
+    apply_python_child_env(&mut cmd);
     cmd.current_dir(workdir);
     cmd.stdin(Stdio::piped());
     cmd.stdout(Stdio::piped());
@@ -652,138 +843,35 @@ fn execute_python_oneshot(
         None
     };
 
-    let mut stdout_pipe = child.stdout.take();
-    let mut stderr_pipe = child.stderr.take();
-
-    if let Some(ref pipe) = stdout_pipe {
-        pc_metal::epoll_rt::set_nonblocking(pipe.as_raw_fd(), true).map_err(|err| {
-            let _ = child.kill();
-            let _ = child.wait();
-            PcError::Internal(format!("failed to set python stdout nonblocking: {err}"))
-        })?;
-    }
-    if let Some(ref pipe) = stderr_pipe {
-        pc_metal::epoll_rt::set_nonblocking(pipe.as_raw_fd(), true).map_err(|err| {
-            let _ = child.kill();
-            let _ = child.wait();
-            PcError::Internal(format!("failed to set python stderr nonblocking: {err}"))
-        })?;
-    }
-
     let deadline = started + Duration::from_secs(timeout_secs);
-    let mut raw_out = Vec::new();
-    let mut dropped_out: usize = 0;
-    let mut raw_err = Vec::new();
-    let mut dropped_err: usize = 0;
-    let mut timed_out = false;
-
-    while stdout_pipe.is_some() || stderr_pipe.is_some() {
-        let Some(rem_ms) = remaining_timeout_ms(deadline) else {
-            timed_out = true;
-            let _ = child.kill();
-            let _ = child.wait();
-            break;
-        };
-
-        let out_fd: Option<RawFd> = stdout_pipe.as_ref().map(AsRawFd::as_raw_fd);
-        let err_fd: Option<RawFd> = stderr_pipe.as_ref().map(AsRawFd::as_raw_fd);
-
-        match pc_metal::epoll_rt::poll_two_fds(out_fd, err_fd, rem_ms) {
-            Ok((out_ready, err_ready)) => {
-                if out_ready {
-                    if let Some(ref mut pipe) = stdout_pipe {
-                        if drain_nonblocking_bounded(
-                            pipe,
-                            &mut raw_out,
-                            &mut dropped_out,
-                            MAX_CAPTURE_BYTES,
-                        ) {
-                            stdout_pipe = None;
-                        }
-                    }
-                }
-                if err_ready {
-                    if let Some(ref mut pipe) = stderr_pipe {
-                        if drain_nonblocking_bounded(
-                            pipe,
-                            &mut raw_err,
-                            &mut dropped_err,
-                            MAX_CAPTURE_BYTES,
-                        ) {
-                            stderr_pipe = None;
-                        }
-                    }
-                }
-                if !out_ready && !err_ready && Instant::now() >= deadline {
-                    timed_out = true;
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break;
-                }
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(err) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(PcError::Internal(format!(
-                    "failed polling python process pipes: {err}"
-                )));
-            }
-        }
-    }
-
-    let exit_code = if timed_out {
-        None
-    } else {
-        loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break status.code(),
-                Ok(None) => {
-                    if Instant::now() >= deadline {
-                        timed_out = true;
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        break None;
-                    }
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-                Err(err) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(PcError::Internal(format!(
-                        "failed waiting for python process: {err}"
-                    )));
-                }
-            }
-        }
-    };
+    let captured = capture_child_output(&mut child, deadline)?;
 
     if let Some(handle) = stdin_writer_thread {
         let _ = handle.join();
     }
 
     let compact_out = compact_output(
-        &redact_secrets(&String::from_utf8_lossy(&raw_out)),
+        &redact_secrets(&String::from_utf8_lossy(&captured.raw_stdout)),
         max_output_bytes,
-        dropped_out,
+        captured.dropped_stdout,
     );
     let compact_err = compact_output(
-        &redact_secrets(&String::from_utf8_lossy(&raw_err)),
+        &redact_secrets(&String::from_utf8_lossy(&captured.raw_stderr)),
         max_output_bytes,
-        dropped_err,
+        captured.dropped_stderr,
     );
 
     Ok(ExecRunResponse {
         workspace: workspace_alias,
         program: program_label,
         job_id: None,
-        exit_code,
-        timed_out,
+        exit_code: captured.exit_code,
+        timed_out: captured.timed_out,
         duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
         stdout: compact_out.text,
         stderr: compact_err.text,
-        truncated: dropped_out > 0
-            || dropped_err > 0
+        truncated: captured.dropped_stdout > 0
+            || captured.dropped_stderr > 0
             || compact_out.truncated
             || compact_err.truncated,
     })
@@ -825,10 +913,7 @@ mod tests {
             max_bytes: None,
             profile: SecurityProfile::ReadOnly,
         };
-        assert_eq!(
-            validate_git_request(&ro_req, true, MountMode::ReadOnly, "repo").unwrap(),
-            true
-        );
+        assert!(validate_git_request(&ro_req, true, MountMode::ReadOnly, "repo").unwrap());
 
         let mut_req = GitRequest {
             workspace: None,
@@ -954,5 +1039,41 @@ mod tests {
         .unwrap();
         assert_eq!(r4.exit_code, Some(1));
         assert!(r4.stderr.contains("ValueError: boom"));
+    }
+
+    #[test]
+    fn python_allowlist_includes_windows_core_env() {
+        for key in ["SystemRoot", "COMSPEC", "TEMP", "USERPROFILE", "PYTHONUTF8"] {
+            assert!(
+                PYTHON_ENV_ALLOWLIST
+                    .iter()
+                    .any(|listed| listed.eq_ignore_ascii_case(key)),
+                "{key}"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolve_python_bin_prefers_venv_scripts_and_skips_windowsapps_stub() {
+        let dir = pc_core::util::TempDir::new().unwrap();
+        let scripts = dir.path().join(".venv").join("Scripts");
+        std::fs::create_dir_all(&scripts).unwrap();
+        let venv_py = scripts.join("python.exe");
+        std::fs::write(&venv_py, b"MZ").unwrap();
+        assert_eq!(resolve_python_bin(dir.path(), dir.path()), venv_py);
+
+        let stub_dir = dir.path().join("WindowsApps");
+        let real_dir = dir.path().join("PyReal");
+        std::fs::create_dir_all(&stub_dir).unwrap();
+        std::fs::create_dir_all(&real_dir).unwrap();
+        std::fs::write(stub_dir.join("python.exe"), b"").unwrap();
+        let real_py = real_dir.join("python.exe");
+        std::fs::write(&real_py, b"MZ").unwrap();
+        let path = std::env::join_paths([&stub_dir, &real_dir]).unwrap();
+        assert_eq!(python_from_path(Some(path.as_os_str())), Some(real_py));
+
+        let stub_only = std::env::join_paths([&stub_dir]).unwrap();
+        assert_eq!(python_from_path(Some(stub_only.as_os_str())), None);
     }
 }

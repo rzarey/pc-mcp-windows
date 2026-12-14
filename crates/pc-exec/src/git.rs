@@ -484,7 +484,7 @@ pub fn try_fast_git_status(repo_root: &Path) -> Option<GitStatusFastResult> {
                 };
                 let size_mismatch = meta.len() != u64::from(entry.file_size);
                 let mtime_mismatch = metadata_mtime_secs(&meta)
-                    .map_or(true, |disk_mtime| disk_mtime != i64::from(entry.mtime_s));
+                    .is_none_or(|disk_mtime| disk_mtime != i64::from(entry.mtime_s));
 
                 if type_mismatch || size_mismatch || mtime_mismatch {
                     entries.push(FastStatusEntry {
