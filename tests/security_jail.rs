@@ -4,6 +4,10 @@ use std::fs;
 
 use pc_core::mini_http::StatusCode;
 use pc_core::{ComputerScope, SecretString, SecurityProfile};
+#[cfg(windows)]
+use pc_core::PcError;
+#[cfg(windows)]
+use pc_workspace::WorkspaceJail;
 use pc_integration_tests::{
     call_mcp_tool, is_mcp_error, obtain_oauth_token, TestHarness, TEST_PUBLIC_ORIGIN,
 };
@@ -419,4 +423,206 @@ fn read_only_mount_allows_reads_and_rejects_writes() {
         fs::read_to_string(&ro_file).expect("re-read ro file"),
         "# Read-Only Docs\nImmutable content.\n"
     );
+}
+
+#[cfg(windows)]
+fn assert_forbidden(result: Result<impl std::fmt::Debug, PcError>, what: &str) {
+    match result {
+        Err(PcError::Forbidden(_)) => {}
+        other => panic!("expected Forbidden for {what}, got {other:?}"),
+    }
+}
+
+#[cfg(windows)]
+fn mklink_junction(link: &std::path::Path, target: &std::path::Path) {
+    use std::os::windows::process::CommandExt;
+
+    let mut cmd = std::process::Command::new("cmd");
+    cmd.raw_arg(format!(
+        "/C mklink /J \"{}\" \"{}\"",
+        link.display(),
+        target.display()
+    ));
+    let status = cmd.status().expect("spawn mklink");
+    assert!(status.success(), "mklink /J failed: {status}");
+}
+
+#[cfg(windows)]
+#[test]
+fn junction_escape_outside_workspace_is_rejected() {
+    let harness = TestHarness::new();
+    let outside_secret = harness.outside_dir.join("host_secret.txt");
+    fs::write(&outside_secret, "TOP_SECRET_JUNCTION").expect("write outside file");
+
+    let junction = harness.rw_workspace.join("escape_junc");
+    mklink_junction(&junction, &harness.outside_dir);
+
+    assert_forbidden(
+        harness
+            .workspace
+            .jail()
+            .open_read(Some("repo"), "escape_junc/host_secret.txt"),
+        "junction open_read",
+    );
+
+    let resource = format!("{TEST_PUBLIC_ORIGIN}/mcp");
+    let tokens = obtain_oauth_token(
+        &harness,
+        "Junction Tester",
+        "native",
+        SecurityProfile::Standard,
+        ComputerScope::Disabled,
+        &resource,
+    );
+
+    for (tool, path) in [
+        ("fs_read", "escape_junc/host_secret.txt"),
+        ("fs_list", "escape_junc"),
+    ] {
+        let (status, body) = call_mcp_tool(
+            harness.router(),
+            "/mcp",
+            &tokens.access_token,
+            tool,
+            json!({
+                "workspace": "repo",
+                "path": path,
+            }),
+        );
+        let text = body.to_string();
+        assert!(
+            is_mcp_error(&body),
+            "{tool} `{path}` should be an MCP error, got status={status}, body={body}"
+        );
+        assert!(
+            text.to_ascii_lowercase().contains("forbidden"),
+            "{tool} `{path}` should be Forbidden, got {body}"
+        );
+        assert!(
+            !text.contains("TOP_SECRET_JUNCTION"),
+            "{tool} leaked junction target: {body}"
+        );
+    }
+
+    fs::remove_dir(&junction).expect("remove junction link");
+    assert_eq!(
+        fs::read_to_string(&outside_secret).expect("outside file still intact"),
+        "TOP_SECRET_JUNCTION"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn symlink_escape_outside_workspace_is_rejected_if_permitted() {
+    use std::os::windows::fs::symlink_file;
+
+    let harness = TestHarness::new();
+    let outside_secret = harness.outside_dir.join("host_secret.txt");
+    fs::write(&outside_secret, "TOP_SECRET_SYMLINK").expect("write outside file");
+
+    let link = harness.rw_workspace.join("escape_link.txt");
+    match symlink_file(&outside_secret, &link) {
+        Err(err) if err.raw_os_error() == Some(1314) => {
+            eprintln!("symlink test skipped: ERROR_PRIVILEGE_NOT_HELD (1314)");
+            return;
+        }
+        Err(err) => panic!("symlink_file failed: {err}"),
+        Ok(()) => {}
+    }
+
+    assert_forbidden(
+        harness
+            .workspace
+            .jail()
+            .open_read(Some("repo"), "escape_link.txt"),
+        "symlink open_read",
+    );
+
+    let resource = format!("{TEST_PUBLIC_ORIGIN}/mcp");
+    let tokens = obtain_oauth_token(
+        &harness,
+        "Symlink Tester",
+        "native",
+        SecurityProfile::Standard,
+        ComputerScope::Disabled,
+        &resource,
+    );
+    let (status, body) = call_mcp_tool(
+        harness.router(),
+        "/mcp",
+        &tokens.access_token,
+        "fs_read",
+        json!({
+            "workspace": "repo",
+            "path": "escape_link.txt",
+        }),
+    );
+    assert!(
+        is_mcp_error(&body),
+        "symlink fs_read should fail, got status={status}, body={body}"
+    );
+    let text = body.to_string();
+    assert!(
+        text.to_ascii_lowercase().contains("forbidden"),
+        "symlink fs_read should be Forbidden, got {body}"
+    );
+    assert!(!text.contains("TOP_SECRET_SYMLINK"));
+    assert_eq!(
+        fs::read_to_string(&outside_secret).expect("outside symlink target intact"),
+        "TOP_SECRET_SYMLINK"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn ads_stream_and_trailing_dot_are_rejected() {
+    let harness = TestHarness::new();
+    fs::write(harness.rw_workspace.join("secret.txt"), "ADS_SECRET_PAYLOAD")
+        .expect("write secret.txt");
+
+    for bad in ["secret.txt::$DATA", ".env."] {
+        assert_forbidden(
+            WorkspaceJail::validate_rel_path(bad).map(|path| path.display().to_string()),
+            bad,
+        );
+        assert_forbidden(
+            harness.workspace.jail().open_read(Some("repo"), bad),
+            bad,
+        );
+    }
+
+    let resource = format!("{TEST_PUBLIC_ORIGIN}/mcp");
+    let tokens = obtain_oauth_token(
+        &harness,
+        "Ads Tester",
+        "native",
+        SecurityProfile::Standard,
+        ComputerScope::Disabled,
+        &resource,
+    );
+    for bad in ["secret.txt::$DATA", ".env."] {
+        let (status, body) = call_mcp_tool(
+            harness.router(),
+            "/mcp",
+            &tokens.access_token,
+            "fs_read",
+            json!({
+                "workspace": "repo",
+                "path": bad,
+            }),
+        );
+        let text = body.to_string();
+        assert!(
+            is_mcp_error(&body),
+            "fs_read `{bad}` should be an MCP error, got status={status}, body={body}"
+        );
+        assert!(
+            text.to_ascii_lowercase().contains("forbidden"),
+            "fs_read `{bad}` should be Forbidden, got {body}"
+        );
+        assert!(
+            !text.contains("ADS_SECRET_PAYLOAD"),
+            "fs_read `{bad}` leaked file bytes: {body}"
+        );
+    }
 }

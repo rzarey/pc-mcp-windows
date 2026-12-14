@@ -67,10 +67,16 @@ impl Default for HarnessOptions {
     }
 }
 
+impl Default for TestHarness {
+    fn default() -> Self {
+        Self::with_options(HarnessOptions::default())
+    }
+}
+
 impl TestHarness {
     /// Builds a fresh isolated PC test environment using default options.
     pub fn new() -> Self {
-        Self::with_options(HarnessOptions::default())
+        Self::default()
     }
 
     /// Builds a fresh isolated PC test environment with custom [`HarnessOptions`].
@@ -112,6 +118,7 @@ impl TestHarness {
                 "rustc".to_string(),
                 "pytest".to_string(),
                 "python3".to_string(),
+                "python".to_string(),
             ],
             coalesce_text_blocks: opts.coalesce_text_blocks,
             omit_structured_content_for_web: opts.omit_structured_content_for_web,
@@ -121,7 +128,7 @@ impl TestHarness {
         };
 
         let store = Arc::new(
-            StateStore::open(&data_dir.join("pc.sqlite")).expect("open state store"),
+            StateStore::open(data_dir.join("pc.sqlite")).expect("open state store"),
         );
         let audit = Arc::new(AuditLogger::noop());
 

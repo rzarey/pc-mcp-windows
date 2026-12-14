@@ -34,47 +34,64 @@ pub type CliResult<T> = Result<T, String>;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-const HELP_TEXT: &str = "\
-PC — Local Linux MCP & Computer Use Server
-Run bare `pc` to start the daemon, auto-tunnel (when configured), and live TUI.
+macro_rules! help_text {
+    ($platform:literal, $service:literal) => {
+        concat!(
+            "PC — Local ",
+            $platform,
+            " MCP & Computer Use Server\n\
+Run bare `pc` to start the daemon, auto-tunnel (when configured), and live TUI.\n\
+\n\
+USAGE:\n\
+  pc [GLOBAL OPTIONS] [COMMAND] [COMMAND OPTIONS]\n\
+\n\
+COMMANDS:\n\
+  up, start, serve, run        Start the Remote MCP HTTP daemon + live TUI (default)\n\
+  stdio                        Run zero-overhead local stdio MCP transport\n\
+  pair                         Mint a one-time 2-minute pairing code on the running daemon\n\
+  status, st                   Display live status from the running daemon\n\
+  revoke                       Revoke all active OAuth sessions and tokens\n\
+  stop                         Gracefully stop the running daemon and close active tunnels\n\
+  pause                        Pause mutating writes and/or computer-use actions\n\
+  resume                       Resume paused writes and computer-use actions\n\
+  tui                          Attach the ANSI TUI dashboard to a running daemon\n\
+  doctor, check                Run configuration, connectivity, and tunnel diagnostics\n\
+",
+            $service,
+            "\n\
+GLOBAL OPTIONS:\n\
+  --config <path>              Path to PC TOML configuration file [env: PC_CONFIG]\n\
+  --admin-addr <addr>          Override loopback admin address [env: PC_ADMIN_ADDR]\n\
+  --enable-desktop             Enable desktop / computer-use tools [env: PC_ENABLE_DESKTOP]\n\
+  --enable-all-tools           Enable all tools [env: PC_ENABLE_ALL_TOOLS]\n\
+  --json                       Emit machine-readable JSON output where supported\n\
+  -h, --help                   Print help information\n\
+  -V, --version                Print version information\n\
+\n\
+UP OPTIONS:\n\
+  --port <u16>                 Override MCP HTTP listen port\n\
+  --listen-mcp <addr>          Address for MCP HTTP server (default: 127.0.0.1:43871)\n\
+  --listen-admin <addr>        Address for loopback admin plane (default: 127.0.0.1:43872)\n\
+  --public-origin <url>        Public HTTPS origin (e.g. https://box.tail1234.ts.net)\n\
+  --tunnel <mode>              Tunnel mode: auto | tailscale | none\n\
+  --profile <profile>          Security profile: ro | standard | elevated\n\
+  --computer <scope>           Computer-use scope: off | observe | act\n\
+  --workspace <spec>           Mount workspace as alias=path[:ro|:rw] (repeatable)\n\
+  --no-tui                     Run headless without the embedded TUI\n"
+        )
+    };
+}
 
-USAGE:
-  pc [GLOBAL OPTIONS] [COMMAND] [COMMAND OPTIONS]
-
-COMMANDS:
-  up, start, serve, run        Start the Remote MCP HTTP daemon + live TUI (default)
-  stdio                        Run zero-overhead local stdio MCP transport
-  pair                         Mint a one-time 2-minute pairing code on the running daemon
-  status, st                   Display live status from the running daemon
-  revoke                       Revoke all active OAuth sessions and tokens
-  stop                         Gracefully stop the running daemon and close active tunnels
-  pause                        Pause mutating writes and/or computer-use actions
-  resume                       Resume paused writes and computer-use actions
-  tui                          Attach the ANSI TUI dashboard to a running daemon
-  doctor, check                Run configuration, connectivity, and tunnel diagnostics
-  install, install-service,
-  install-services, service    Generate and install a hardened systemd user service
-
-GLOBAL OPTIONS:
-  --config <path>              Path to PC TOML configuration file [env: PC_CONFIG]
-  --admin-addr <addr>          Override loopback admin address [env: PC_ADMIN_ADDR]
-  --enable-desktop             Enable desktop / computer-use tools [env: PC_ENABLE_DESKTOP]
-  --enable-all-tools           Enable all tools [env: PC_ENABLE_ALL_TOOLS]
-  --json                       Emit machine-readable JSON output where supported
-  -h, --help                   Print help information
-  -V, --version                Print version information
-
-UP OPTIONS:
-  --port <u16>                 Override MCP HTTP listen port
-  --listen-mcp <addr>          Address for MCP HTTP server (default: 127.0.0.1:43871)
-  --listen-admin <addr>        Address for loopback admin plane (default: 127.0.0.1:43872)
-  --public-origin <url>        Public HTTPS origin (e.g. https://box.tail1234.ts.net)
-  --tunnel <mode>              Tunnel mode: auto | tailscale | none
-  --profile <profile>          Security profile: ro | standard | elevated
-  --computer <scope>           Computer-use scope: off | observe | act
-  --workspace <spec>           Mount workspace as alias=path[:ro|:rw] (repeatable)
-  --no-tui                     Run headless without the embedded TUI
-";
+#[cfg(windows)]
+const HELP_TEXT: &str = help_text!(
+    "Windows",
+    "  install, install-service,\n  install-services, service    systemd is Linux-only; use Task Scheduler or the Startup folder\n"
+);
+#[cfg(not(windows))]
+const HELP_TEXT: &str = help_text!(
+    "Linux",
+    "  install, install-service,\n  install-services, service    Generate and install a hardened systemd user service\n"
+);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Cli {
@@ -642,7 +659,7 @@ fn run_main(cli: Cli) -> CliResult<()> {
     };
 
     let (mut config, mut resolved_config_path) = load_config(cli.config.as_deref())?;
-    apply_global_tool_flags(&mut config, cli.enable_desktop, cli.enable_all_tools);
+    apply_global_tool_flags(&mut config, cli.enable_desktop, cli.enable_all_tools)?;
     let admin_addr = cli.admin_addr.unwrap_or(config.listen_admin);
 
     match command {
@@ -663,15 +680,14 @@ fn run_main(cli: Cli) -> CliResult<()> {
                         mode: MountMode::ReadWrite,
                     });
                 }
-                if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
-                    let home_path = PathBuf::from(home);
-                    if cwd.as_ref() != Some(&home_path) {
-                        config.workspaces.push(WorkspaceMount {
-                            alias: "home".to_string(),
-                            path: home_path,
-                            mode: MountMode::ReadWrite,
-                        });
-                    }
+                if let Some(home_path) = user_home_dir()
+                    && cwd.as_ref() != Some(&home_path)
+                {
+                    config.workspaces.push(WorkspaceMount {
+                        alias: "home".to_string(),
+                        path: home_path,
+                        mode: MountMode::ReadWrite,
+                    });
                 }
             }
             let tunnel_provider = args.tunnel.unwrap_or(TunnelProvider::Auto);
@@ -801,15 +817,83 @@ fn run_main(cli: Cli) -> CliResult<()> {
     }
 }
 
+fn user_home_dir() -> Option<PathBuf> {
+    for key in ["HOME", "USERPROFILE"] {
+        if let Some(home) = std::env::var_os(key).filter(|value| !value.is_empty()) {
+            return Some(PathBuf::from(home));
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
 fn default_config_path() -> Option<PathBuf> {
-    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
-        && !xdg.is_empty()
-    {
+    if let Some(appdata) = std::env::var_os("APPDATA").filter(|value| !value.is_empty()) {
+        return Some(PathBuf::from(appdata).join("pc").join("config.toml"));
+    }
+    std::env::var_os("USERPROFILE").filter(|value| !value.is_empty()).map(|home| {
+        PathBuf::from(home)
+            .join(".config")
+            .join("pc")
+            .join("config.toml")
+    })
+}
+
+#[cfg(not(windows))]
+fn default_config_path() -> Option<PathBuf> {
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|value| !value.is_empty()) {
         return Some(PathBuf::from(xdg).join("pc").join("config.toml"));
     }
     std::env::var_os("HOME")
-        .filter(|h| !h.is_empty())
-        .map(|h| PathBuf::from(h).join(".config").join("pc").join("config.toml"))
+        .filter(|home| !home.is_empty())
+        .map(|home| PathBuf::from(home).join(".config").join("pc").join("config.toml"))
+}
+
+/// Escape `\` and `"` so a path survives a TOML basic string.
+fn escape_toml_basic_string(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '\\' | '"' => {
+                escaped.push('\\');
+                escaped.push(ch);
+            }
+            _ => escaped.push(ch),
+        }
+    }
+    escaped
+}
+
+#[cfg(windows)]
+const STARTER_CONFIG_HEADER: &str = "# PC — Local Windows MCP Configuration\n";
+#[cfg(not(windows))]
+const STARTER_CONFIG_HEADER: &str = "# PC — Local Linux MCP Configuration\n";
+
+fn starter_config_toml(config: &PcConfig) -> String {
+    let data_dir = escape_toml_basic_string(&config.data_dir.display().to_string());
+    format!(
+        "{STARTER_CONFIG_HEADER}\
+         listen_mcp = \"{listen_mcp}\"\n\
+         listen_admin = \"{listen_admin}\"\n\
+         \n\
+         # Tailscale Funnel HTTPS origin (auto-detected from tailscale status if omitted):\n\
+         # public_origin = \"https://your-host.your-tailnet.ts.net\"\n\
+         \n\
+         profile = \"elevated\"\n\
+         computer_scope = \"act\"\n\
+         computer_app_allowlist = []\n\
+         data_dir = \"{data_dir}\"\n\
+         \n\
+         enable_desktop = false\n\
+         enable_all_tools = false\n\
+         coalesce_text_blocks = true\n\
+         omit_structured_content_for_web = true\n\
+         idle_timeout_secs = 0\n\
+         \n\
+         exec_allowlist = [\"*\"]\n",
+        listen_mcp = config.listen_mcp,
+        listen_admin = config.listen_admin,
+    )
 }
 
 fn ensure_default_config_file(config: &PcConfig) -> Option<PathBuf> {
@@ -821,30 +905,7 @@ fn ensure_default_config_file(config: &PcConfig) -> Option<PathBuf> {
     if std::fs::create_dir_all(parent).is_err() {
         return None;
     }
-    let starter = format!(
-        "# PC — Local Linux MCP Configuration\n\
-         listen_mcp = \"{}\"\n\
-         listen_admin = \"{}\"\n\
-         \n\
-         # Tailscale Funnel HTTPS origin (auto-detected from tailscale status if omitted):\n\
-         # public_origin = \"https://your-host.your-tailnet.ts.net\"\n\
-         \n\
-         profile = \"elevated\"\n\
-         computer_scope = \"act\"\n\
-         computer_app_allowlist = []\n\
-         data_dir = \"{}\"\n\
-         \n\
-         enable_desktop = false\n\
-         enable_all_tools = false\n\
-         coalesce_text_blocks = true\n\
-         omit_structured_content_for_web = true\n\
-         idle_timeout_secs = 0\n\
-         \n\
-         exec_allowlist = [\"*\"]\n",
-        config.listen_mcp,
-        config.listen_admin,
-        config.data_dir.display()
-    );
+    let starter = starter_config_toml(config);
     if std::fs::write(&path, starter).is_err() {
         return None;
     }
@@ -914,13 +975,19 @@ fn parse_workspace_spec(spec: &str) -> CliResult<WorkspaceMount> {
     })
 }
 
-fn apply_global_tool_flags(config: &mut PcConfig, enable_desktop: bool, enable_all_tools: bool) {
+fn apply_global_tool_flags(
+    config: &mut PcConfig,
+    enable_desktop: bool,
+    enable_all_tools: bool,
+) -> CliResult<()> {
     if enable_desktop {
         config.enable_desktop = true;
+        pc_computer::check_desktop_supported(config.enable_desktop).map_err(|err| err.to_string())?;
     }
     if enable_all_tools {
         config.enable_all_tools = true;
     }
+    Ok(())
 }
 
 fn apply_up_overrides(config: &mut PcConfig, args: &UpArgs) -> CliResult<()> {
@@ -1273,7 +1340,15 @@ fn run_doctor(
         );
     }
 
-    // 5. Systemd user unit check
+    // systemd user units exist only on Linux.
+    #[cfg(windows)]
+    {
+        println!(
+            "  [INFO] systemd service is Linux-only (use Windows Task Scheduler or Startup folder for pc.exe up --no-tui)"
+        );
+        println!("  [INFO] Default config path: %APPDATA%\\pc\\config.toml");
+    }
+    #[cfg(not(windows))]
     if let Ok(unit_path) = default_unit_path() {
         if unit_path.is_file() {
             println!("  [PASS] systemd user unit present: {}", unit_path.display());
@@ -1474,6 +1549,40 @@ mod tests {
     }
 
     #[test]
+    fn ensure_default_config_file_escapes_windows_backslashes() -> CliResult<()> {
+        let cfg = PcConfig {
+            data_dir: PathBuf::from(r"C:\Users\test user\AppData\Local\pc"),
+            ..PcConfig::default()
+        };
+        let toml = starter_config_toml(&cfg);
+        let parsed = PcConfig::from_toml_str(&toml).map_err(|err| err.to_string())?;
+        assert_eq!(
+            parsed.data_dir,
+            PathBuf::from(r"C:\Users\test user\AppData\Local\pc")
+        );
+        assert_eq!(escape_toml_basic_string(r#"C:\a "b""#), r#"C:\\a \"b\""#);
+        #[cfg(windows)]
+        assert!(toml.contains("Local Windows MCP Configuration"));
+        #[cfg(not(windows))]
+        assert!(toml.contains("Local Linux MCP Configuration"));
+        Ok(())
+    }
+
+    #[test]
+    fn parse_workspace_spec_handles_windows_drive_letters() -> CliResult<()> {
+        let rw = parse_workspace_spec(r"repo=C:\Users\dev\repo:rw")?;
+        assert_eq!(rw.alias, "repo");
+        assert_eq!(rw.path, PathBuf::from(r"C:\Users\dev\repo"));
+        assert_eq!(rw.mode, MountMode::ReadWrite);
+
+        let plain = parse_workspace_spec(r"repo=C:\Users\dev\repo")?;
+        assert_eq!(plain.alias, "repo");
+        assert_eq!(plain.path, PathBuf::from(r"C:\Users\dev\repo"));
+        assert_eq!(plain.mode, MountMode::ReadOnly);
+        Ok(())
+    }
+
+    #[test]
     fn parses_global_tool_profile_flags_and_env_defaults() -> CliResult<()> {
         let cli = parse_test(&["--enable-desktop", "up"])?;
         assert!(cli.enable_desktop);
@@ -1494,15 +1603,51 @@ mod tests {
         assert!(from_env.enable_desktop);
         assert_eq!(from_env.config, Some(PathBuf::from("/etc/pc.toml")));
 
-        let mut cfg = PcConfig::default();
-        cfg.enable_desktop = true;
-        apply_global_tool_flags(&mut cfg, false, false);
+        let mut cfg = PcConfig {
+            enable_desktop: true,
+            ..PcConfig::default()
+        };
+        apply_global_tool_flags(&mut cfg, false, false)?;
         assert!(cfg.enable_desktop);
         assert!(!cfg.enable_all_tools);
 
-        apply_global_tool_flags(&mut cfg, false, true);
+        apply_global_tool_flags(&mut cfg, false, true)?;
         assert!(cfg.enable_desktop);
         assert!(cfg.enable_all_tools);
         Ok(())
+    }
+
+    #[test]
+    fn help_text_matches_host_platform() {
+        #[cfg(windows)]
+        {
+            assert!(HELP_TEXT.contains("Local Windows MCP"));
+            assert!(HELP_TEXT.contains("systemd is Linux-only"));
+            assert!(HELP_TEXT.contains("Task Scheduler"));
+        }
+        #[cfg(not(windows))]
+        {
+            assert!(HELP_TEXT.contains("Local Linux MCP"));
+            assert!(HELP_TEXT.contains("hardened systemd user service"));
+        }
+    }
+
+    #[test]
+    fn desktop_flag_checks_platform_support() {
+        let mut cfg = PcConfig::default();
+        let enabled = apply_global_tool_flags(&mut cfg, true, false);
+        #[cfg(windows)]
+        {
+            assert!(enabled.is_err(), "{enabled:?}");
+        }
+        #[cfg(not(windows))]
+        {
+            assert!(enabled.is_ok(), "{enabled:?}");
+            assert!(cfg.enable_desktop);
+        }
+
+        let mut off = PcConfig::default();
+        assert!(apply_global_tool_flags(&mut off, false, false).is_ok());
+        assert!(!off.enable_desktop);
     }
 }
