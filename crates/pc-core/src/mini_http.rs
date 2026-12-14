@@ -1463,4 +1463,34 @@ mod tests {
         shutdown.trigger();
         server.join().expect("unix server join");
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_serve_http1_exits_cleanly_when_event_signaled_externally() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind tcp");
+        let shutdown = ShutdownSignal::new().expect("shutdown signal");
+        let server_shutdown = shutdown.clone();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+
+        let server = std::thread::spawn(move || {
+            let res = serve_http1(listener, 1024, server_shutdown, |_| {
+                Response::text(StatusCode::OK, "ok")
+            });
+            let _ = done_tx.send(res);
+        });
+
+        std::thread::sleep(Duration::from_millis(30));
+        shutdown
+            .event_fd()
+            .expect("event_fd")
+            .signal()
+            .expect("signal event");
+
+        let serve_res = done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("serve_http1 must exit cleanly without spin-loop");
+        serve_res.expect("serve_http1 ok");
+        assert!(shutdown.is_triggered());
+        server.join().expect("server join");
+    }
 }

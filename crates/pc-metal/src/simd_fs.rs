@@ -2433,6 +2433,7 @@ impl SafeDir {
         #[cfg(windows)]
         {
             use std::io::Write;
+            use std::os::windows::fs::OpenOptionsExt as _;
 
             let temp_comps = win_safedir::validate_rel_components(temp_rel)?;
             let rel_comps = win_safedir::validate_rel_components(rel)?;
@@ -2449,7 +2450,15 @@ impl SafeDir {
                 .write(true)
                 .create(true)
                 .truncate(true)
+                .custom_flags(win32_fs::FILE_FLAG_OPEN_REPARSE_POINT)
                 .open(&temp_path)?;
+            let info = win32_fs::file_info(&file)?;
+            if (info.dw_file_attributes & win32_fs::FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "reparse point (symlink or junction) is not allowed inside SafeDir",
+                ));
+            }
             if let Err(err) = file.write_all(data).and_then(|()| file.sync_all()) {
                 drop(file);
                 let _ = std::fs::remove_file(&temp_path);

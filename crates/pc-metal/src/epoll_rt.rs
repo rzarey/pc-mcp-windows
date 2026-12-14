@@ -277,11 +277,14 @@ impl EventFd {
         #[cfg(windows)]
         {
             let prev = self.counter.swap(0, Ordering::AcqRel);
+            let os_signaled = prev == 0
+                // SAFETY: `self.handle` is a valid Win32 manual-reset event handle; zero-timeout polls state.
+                && unsafe { win32::WaitForMultipleObjects(1, &self.handle, 0, 0) == win32::WAIT_OBJECT_0 };
             // SAFETY: `self.handle` is a valid Win32 manual-reset event handle.
             if unsafe { win32::ResetEvent(self.handle) } == 0 {
                 return Err(io::Error::last_os_error());
             }
-            Ok(prev)
+            Ok(if os_signaled { 1 } else { prev })
         }
     }
 
@@ -291,6 +294,18 @@ impl EventFd {
     #[must_use]
     pub fn as_raw_fd(&self) -> RawFd {
         self.fd
+    }
+
+    /// Returns `true` if this event is currently signaled (either via [`Self::signal`]
+    /// or via the console control handler calling `SetEvent`) without draining it.
+    #[cfg(windows)]
+    #[must_use]
+    pub fn is_signaled(&self) -> bool {
+        if self.counter.load(Ordering::Acquire) > 0 {
+            return true;
+        }
+        // SAFETY: `self.handle` is a valid Win32 manual-reset event handle; zero-timeout polls state.
+        unsafe { win32::WaitForMultipleObjects(1, &self.handle, 0, 0) == win32::WAIT_OBJECT_0 }
     }
 
     /// Returns the underlying Win32 `HANDLE` on Windows.
@@ -993,5 +1008,20 @@ mod tests {
 
         p1.close_write();
         assert_eq!(poll_two_fds(Some(p1.read_fd), None, 50).unwrap(), (true, false));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_console_ctrl_handler_marks_event_signaled_and_drains() {
+        let efd = EventFd::new().unwrap();
+        assert!(!efd.is_signaled());
+        let prev = SHUTDOWN_WAKE_HANDLE.swap(efd.raw_handle(), Ordering::AcqRel);
+        // SAFETY: `SHUTDOWN_WAKE_HANDLE` holds `efd.raw_handle()` which is live for this test.
+        let handled = unsafe { console_ctrl_handler(win32::CTRL_C_EVENT) };
+        SHUTDOWN_WAKE_HANDLE.store(prev, Ordering::Release);
+        assert_eq!(handled, 1);
+        assert!(efd.is_signaled());
+        assert_eq!(efd.drain().unwrap(), 1);
+        assert!(!efd.is_signaled());
     }
 }

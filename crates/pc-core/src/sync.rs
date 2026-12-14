@@ -74,7 +74,15 @@ impl ShutdownSignal {
     /// Returns `true` once [`Self::trigger`] has been called.
     #[must_use]
     pub fn is_triggered(&self) -> bool {
-        self.inner.triggered.load(Ordering::Acquire)
+        if self.inner.triggered.load(Ordering::Acquire) {
+            return true;
+        }
+        #[cfg(windows)]
+        if self.inner.event_fd.as_ref().is_some_and(EventFd::is_signaled) {
+            self.inner.triggered.store(true, Ordering::Release);
+            return true;
+        }
+        false
     }
 
     /// Returns the underlying `eventfd` file descriptor for epoll registration, or `-1` if unavailable.
@@ -138,6 +146,17 @@ mod tests {
         assert!(sig.event_fd().is_some());
 
         sig.trigger();
+        assert!(sig.is_triggered());
+        assert!(clone.is_triggered());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_external_event_signal_trips_is_triggered() {
+        let sig = ShutdownSignal::new().expect("create shutdown signal");
+        let clone = sig.clone();
+        assert!(!sig.is_triggered());
+        sig.event_fd().expect("event_fd").signal().expect("signal event");
         assert!(sig.is_triggered());
         assert!(clone.is_triggered());
     }
