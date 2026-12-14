@@ -3,7 +3,7 @@
 use pc_core::{ComputerScope, SecurityProfile};
 use serde_json::{Value, json};
 
-use super::{ToolAnnotations, ToolDescriptor, ToolPolicy, ToolSpec};
+use super::{ToolAnnotations, ToolDescriptor, ToolPolicy, ToolSpec, host_desc};
 
 /// Returns the 7 read-only filesystem and workspace inspection tool specs.
 #[must_use]
@@ -36,7 +36,10 @@ pub fn specs() -> Vec<ToolSpec> {
     vec![
         ro_spec(
             "workspace_info",
-            "List mounted workspace directories, access modes, and write-pause status on the user's local Linux PC.",
+            host_desc!(
+                "List mounted workspace directories, access modes, and write-pause status on the user's ",
+                "."
+            ),
             json!({
                 "type": "object",
                 "properties": {},
@@ -45,7 +48,10 @@ pub fn specs() -> Vec<ToolSpec> {
         ),
         ro_spec(
             "fs_list",
-            "List files and directories inside a workspace on the user's local Linux PC with depth capping and cursor pagination.",
+            host_desc!(
+                "List files and directories inside a workspace on the user's ",
+                " with depth capping and cursor pagination."
+            ),
             json!({
                 "type": "object",
                 "properties": {
@@ -61,7 +67,10 @@ pub fn specs() -> Vec<ToolSpec> {
         ),
         ro_spec(
             "fs_read",
-            "Read a bounded UTF-8 file slice on the user's local Linux PC with SHA-256 ETag caching and secret redaction.",
+            host_desc!(
+                "Read a bounded UTF-8 file slice on the user's ",
+                " with SHA-256 ETag caching and secret redaction."
+            ),
             json!({
                 "type": "object",
                 "properties": {
@@ -78,7 +87,10 @@ pub fn specs() -> Vec<ToolSpec> {
         ),
         ro_spec(
             "fs_read_batch",
-            "Read multiple files on the user's local Linux PC in one call using max-min fair byte budgeting.",
+            host_desc!(
+                "Read multiple files on the user's ",
+                " in one call using max-min fair byte budgeting."
+            ),
             json!({
                 "type": "object",
                 "properties": {
@@ -108,7 +120,10 @@ pub fn specs() -> Vec<ToolSpec> {
         ),
         ro_spec(
             "fs_outline",
-            "Extract code symbols and Markdown headings from a file on the user's local Linux PC.",
+            host_desc!(
+                "Extract code symbols and Markdown headings from a file on the user's ",
+                "."
+            ),
             json!({
                 "type": "object",
                 "properties": {
@@ -122,7 +137,10 @@ pub fn specs() -> Vec<ToolSpec> {
         ),
         ro_spec(
             "fs_search",
-            "Search file contents with ripgrep-grade literal or regex matching across a workspace on the user's local Linux PC.",
+            host_desc!(
+                "Search file contents with ripgrep-grade literal or regex matching across a workspace on the user's ",
+                "."
+            ),
             json!({
                 "type": "object",
                 "properties": {
@@ -142,7 +160,10 @@ pub fn specs() -> Vec<ToolSpec> {
         ),
         ro_spec(
             "fs_glob",
-            "Find files matching a gitignore-aware glob pattern on the user's local Linux PC, optionally sorted by modification time.",
+            host_desc!(
+                "Find files matching a gitignore-aware glob pattern on the user's ",
+                ", optionally sorted by modification time."
+            ),
             json!({
                 "type": "object",
                 "properties": {

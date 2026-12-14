@@ -233,6 +233,11 @@ impl DiscoverResult {
     }
 }
 
+#[cfg(windows)]
+pub(crate) const HOST_OS_LABEL: &str = "local Windows PC";
+#[cfg(not(windows))]
+pub(crate) const HOST_OS_LABEL: &str = "local Linux PC";
+
 /// Response payload for MCP `2025-11-25` `initialize` (backward compatibility).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -253,7 +258,9 @@ impl InitializeResult {
             protocol_version: version.to_owned(),
             server_info: ServerInfo::default(),
             capabilities: ServerCapabilities::default(),
-            instructions: "MCP bridge to the user's local Linux PC. Use tools/list to inspect tools permitted for your active grant and security profile.".to_owned(),
+            instructions: format!(
+                "MCP bridge to the user's {HOST_OS_LABEL}. Use tools/list to inspect tools permitted for your active grant and security profile."
+            ),
             meta: CacheMeta::caller_default(),
         }
     }
@@ -485,5 +492,22 @@ mod tests {
         assert_eq!(negotiate_protocol_version(Some("2025-11-25")), "2025-11-25");
         assert_eq!(negotiate_protocol_version(None), "2026-07-28");
         assert_eq!(negotiate_protocol_version(Some("2024-11-05")), "2026-07-28");
+    }
+
+    #[test]
+    fn initialize_instructions_name_the_host_os() {
+        let instructions = InitializeResult::for_version("2026-07-28").instructions;
+        #[cfg(windows)]
+        {
+            assert!(instructions.contains("local Windows PC"));
+            assert!(!instructions.contains("local Linux PC"));
+        }
+        #[cfg(not(windows))]
+        {
+            assert_eq!(
+                instructions,
+                "MCP bridge to the user's local Linux PC. Use tools/list to inspect tools permitted for your active grant and security profile."
+            );
+        }
     }
 }

@@ -675,7 +675,12 @@ mod tests {
         let auth = Arc::new(AuthService::new(Arc::clone(&state)));
         let workspace = Arc::new(WorkspaceEngine::new(Arc::clone(&state)).expect("workspace"));
         let exec = Arc::new(ExecEngine::new(Arc::clone(&state)));
+        #[cfg(not(windows))]
         let computer = Arc::new(ComputerEngine::new(Arc::clone(&state)));
+        #[cfg(windows)]
+        let computer = Arc::new(
+            ComputerEngine::new(Arc::clone(&state)).expect("desktop is disabled in this fixture"),
+        );
         let server = Arc::new(McpServer::new(state, auth, workspace, exec, computer));
 
         (dir, server)

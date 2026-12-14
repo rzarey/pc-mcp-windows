@@ -270,13 +270,28 @@ pub fn guide_instructions(provider: TunnelProvider, mcp_port: u16, admin_port: u
         TunnelProvider::None => format!(
             "Tunnel disabled (--tunnel none). Local MCP listens on http://127.0.0.1:{mcp_port}."
         ),
-        TunnelProvider::Auto | TunnelProvider::Tailscale => format!(
-            "Tailscale Funnel setup (exposes ONLY MCP port {mcp_port}, never admin port {admin_port}):\n  \
-             1. sudo tailscale up --hostname=pc\n  \
-             2. sudo tailscale set --operator=$USER\n  \
-             3. Set public_origin = \"https://<node>.ts.net\" in ~/.config/pc/config.toml\n  \
-             4. Run `pc` — Tailscale Funnel auto-starts and closes automatically on Ctrl+C / q."
-        ),
+        TunnelProvider::Auto | TunnelProvider::Tailscale => {
+            #[cfg(windows)]
+            {
+                format!(
+                    "Tailscale Funnel setup (exposes ONLY MCP port {mcp_port}, never admin port {admin_port}):\n  \
+                     1. tailscale.exe up --hostname=pc\n  \
+                     2. tailscale.exe funnel --bg {mcp_port}\n  \
+                     3. Set public_origin = \"https://<node>.ts.net\" in %APPDATA%\\pc\\config.toml\n  \
+                     4. Run `pc.exe` — Tailscale Funnel auto-starts and closes automatically on Ctrl+C / q."
+                )
+            }
+            #[cfg(not(windows))]
+            {
+                format!(
+                    "Tailscale Funnel setup (exposes ONLY MCP port {mcp_port}, never admin port {admin_port}):\n  \
+                     1. sudo tailscale up --hostname=pc\n  \
+                     2. sudo tailscale set --operator=$USER\n  \
+                     3. Set public_origin = \"https://<node>.ts.net\" in ~/.config/pc/config.toml\n  \
+                     4. Run `pc` — Tailscale Funnel auto-starts and closes automatically on Ctrl+C / q."
+                )
+            }
+        }
     }
 }
 
@@ -443,12 +458,17 @@ pub fn verify_public_endpoint(
     })
 }
 
+#[cfg(windows)]
+const CURL_DISCARD: &str = "NUL";
+#[cfg(not(windows))]
+const CURL_DISCARD: &str = "/dev/null";
+
 fn probe_http_status(curl_bin: &Path, target_url: &str, max_time_secs: u64) -> Option<u16> {
     let output = Command::new(curl_bin)
         .args([
             "-sS",
             "-o",
-            "/dev/null",
+            CURL_DISCARD,
             "-w",
             "%{http_code}",
             "--max-time",
@@ -465,23 +485,94 @@ fn probe_http_status(curl_bin: &Path, target_url: &str, max_time_secs: u64) -> O
     if code == 0 { None } else { Some(code) }
 }
 
-/// Finds an executable binary on `PATH` or `~/.local/bin`.
+/// Finds an executable binary on `PATH`.
+///
+/// Unix also checks `~/.local/bin`. Windows also checks `{name}.exe`,
+/// `C:\Program Files\Tailscale\tailscale.exe` when looking up Tailscale, and `%LOCALAPPDATA%\pc\bin`.
 #[must_use]
 pub fn find_in_path(binary: &str) -> Option<PathBuf> {
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
-        let candidate = dir.join(binary);
-        if is_executable_file(&candidate) {
-            return Some(candidate);
+    #[cfg(windows)]
+    {
+        let path_var = std::env::var_os("PATH");
+        let local_app_data = std::env::var_os("LOCALAPPDATA");
+        first_existing_file(&windows_lookup_candidates(
+            binary,
+            path_var.as_deref(),
+            local_app_data.as_deref(),
+        ))
+    }
+    #[cfg(not(windows))]
+    {
+        let path_var = std::env::var_os("PATH")?;
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join(binary);
+            if is_executable_file(&candidate) {
+                return Some(candidate);
+            }
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            let local_bin = PathBuf::from(home).join(".local/bin").join(binary);
+            if is_executable_file(&local_bin) {
+                return Some(local_bin);
+            }
+        }
+        None
+    }
+}
+
+#[cfg(windows)]
+const TAILSCALE_DEFAULT_EXE: &str = r"C:\Program Files\Tailscale\tailscale.exe";
+
+#[cfg(windows)]
+fn windows_binary_names(binary: &str) -> Vec<String> {
+    let exe_suffix = binary
+        .get(binary.len().saturating_sub(4)..)
+        .is_some_and(|suffix| suffix.eq_ignore_ascii_case(".exe"));
+    if exe_suffix {
+        vec![binary.to_string()]
+    } else {
+        vec![format!("{binary}.exe"), binary.to_string()]
+    }
+}
+
+#[cfg(windows)]
+fn is_tailscale_query(binary: &str) -> bool {
+    binary.eq_ignore_ascii_case("tailscale") || binary.eq_ignore_ascii_case("tailscale.exe")
+}
+
+#[cfg(windows)]
+fn windows_lookup_candidates(
+    binary: &str,
+    path_var: Option<&std::ffi::OsStr>,
+    local_app_data: Option<&std::ffi::OsStr>,
+) -> Vec<PathBuf> {
+    let names = windows_binary_names(binary);
+    let mut out = Vec::new();
+    if let Some(path_var) = path_var.filter(|value| !value.is_empty()) {
+        for dir in std::env::split_paths(path_var) {
+            for name in &names {
+                out.push(dir.join(name));
+            }
         }
     }
-    if let Some(home) = std::env::var_os("HOME") {
-        let local_bin = PathBuf::from(home).join(".local/bin").join(binary);
-        if is_executable_file(&local_bin) {
-            return Some(local_bin);
+    if is_tailscale_query(binary) {
+        out.push(PathBuf::from(TAILSCALE_DEFAULT_EXE));
+    }
+    if let Some(local) = local_app_data.filter(|value| !value.is_empty()) {
+        let bin = PathBuf::from(local).join("pc").join("bin");
+        for name in &names {
+            out.push(bin.join(name));
         }
     }
-    None
+    out
+}
+
+#[cfg(windows)]
+fn first_existing_file(candidates: &[PathBuf]) -> Option<PathBuf> {
+    candidates
+        .iter()
+        .find(|path| is_executable_file(path))
+        .cloned()
 }
 
 fn is_executable_file(path: &Path) -> bool {
@@ -543,5 +634,76 @@ mod tests {
         assert!(guide.contains("tailscale"));
         assert!(guide.contains("43871"));
         assert!(guide.contains("43872"));
+        #[cfg(not(windows))]
+        {
+            assert!(guide.contains("sudo tailscale"));
+            assert!(guide.contains("~/.config/pc/config.toml"));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn guide_instructions_use_windows_tailscale_without_sudo() {
+        let guide = guide_instructions(TunnelProvider::Tailscale, 43871, 43872);
+        assert!(guide.contains("tailscale.exe"));
+        assert!(guide.contains(r"%APPDATA%\pc\config.toml"));
+        assert!(guide.contains("43871"));
+        assert!(guide.contains("43872"));
+        assert!(!guide.contains("sudo"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn curl_discards_body_to_nul() {
+        assert_eq!(CURL_DISCARD, "NUL");
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn curl_discards_body_to_dev_null() {
+        assert_eq!(CURL_DISCARD, "/dev/null");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_candidates_cover_exe_tailscale_install_and_localappdata() {
+        use std::ffi::OsStr;
+        let cands = super::windows_lookup_candidates(
+            "tailscale",
+            Some(OsStr::new(r"D:\tools")),
+            Some(OsStr::new(r"D:\Users\ada\AppData\Local")),
+        );
+        assert_eq!(
+            cands.first().map(std::path::PathBuf::as_path),
+            Some(std::path::Path::new(r"D:\tools\tailscale.exe"))
+        );
+        assert!(cands.iter().any(|path| path.as_os_str() == OsStr::new(r"D:\tools\tailscale")));
+        assert!(cands.iter().any(|path| {
+            path.as_os_str() == OsStr::new(r"C:\Program Files\Tailscale\tailscale.exe")
+        }));
+        assert!(cands.iter().any(|path| {
+            path.as_os_str() == OsStr::new(r"D:\Users\ada\AppData\Local\pc\bin\tailscale.exe")
+        }));
+
+        let curl = super::windows_lookup_candidates("curl.exe", Some(OsStr::new(r"D:\bin")), None);
+        assert!(curl.iter().any(|path| path.as_os_str() == OsStr::new(r"D:\bin\curl.exe")));
+        assert!(!curl.iter().any(|path| path.ends_with("curl.exe.exe")));
+        assert!(!curl.iter().any(|path| path.ends_with("tailscale.exe")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_lookup_resolves_an_existing_exe() {
+        let dir = std::env::temp_dir().join(format!("pc-find-{}", std::process::id()));
+        let exe = dir.join("curl.exe");
+        let created = std::fs::create_dir_all(&dir).is_ok() && std::fs::write(&exe, b"").is_ok();
+        assert!(created, "temp exe");
+        let found = super::first_existing_file(&super::windows_lookup_candidates(
+            "curl",
+            Some(dir.as_os_str()),
+            None,
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(found.as_deref(), Some(exe.as_path()));
     }
 }

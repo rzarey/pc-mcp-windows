@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+#[cfg(not(windows))]
 use std::process::Command;
 
 use pc_core::{MountMode, PcConfig};
@@ -41,24 +42,38 @@ impl SystemdUnitConfig {
     }
 }
 
+#[cfg(windows)]
+fn windows_systemd_unavailable() -> String {
+    "systemd is only available on Linux. On Windows, use Task Scheduler or the Startup folder to run `pc.exe up --no-tui`.".to_string()
+}
+
 /// Returns the default user systemd unit path (`~/.config/systemd/user/pc.service`).
+///
+/// On Windows this is an error: systemd user units exist only on Linux.
 pub fn default_unit_path() -> CliResult<PathBuf> {
-    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
-        && !xdg.is_empty()
+    #[cfg(windows)]
     {
-        return Ok(PathBuf::from(xdg)
+        Err(windows_systemd_unavailable())
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
+            && !xdg.is_empty()
+        {
+            return Ok(PathBuf::from(xdg)
+                .join("systemd")
+                .join("user")
+                .join("pc.service"));
+        }
+        let home = std::env::var_os("HOME")
+            .filter(|h| !h.is_empty())
+            .ok_or_else(|| "neither XDG_CONFIG_HOME nor HOME is set".to_string())?;
+        Ok(PathBuf::from(home)
+            .join(".config")
             .join("systemd")
             .join("user")
-            .join("pc.service"));
+            .join("pc.service"))
     }
-    let home = std::env::var_os("HOME")
-        .filter(|h| !h.is_empty())
-        .ok_or_else(|| "neither XDG_CONFIG_HOME nor HOME is set".to_string())?;
-    Ok(PathBuf::from(home)
-        .join(".config")
-        .join("systemd")
-        .join("user")
-        .join("pc.service"))
 }
 
 /// Renders a hardened systemd user unit file for `pc up`.
@@ -121,60 +136,68 @@ pub fn install_user_service(
     unit_path: &Path,
     enable_now: bool,
 ) -> CliResult<Vec<String>> {
-    let parent = unit_path
-        .parent()
-        .ok_or_else(|| "systemd unit path has no parent directory".to_string())?;
-    std::fs::create_dir_all(parent)
-        .map_err(|err| format!("failed to create directory {}: {err}", parent.display()))?;
-
-    let rendered = render_unit(cfg);
-    std::fs::write(unit_path, &rendered)
-        .map_err(|err| format!("failed to write systemd unit to {}: {err}", unit_path.display()))?;
-
-    let mut notes = vec![format!("Wrote hardened unit to {}", unit_path.display())];
-
-    match Command::new("systemctl")
-        .args(["--user", "daemon-reload"])
-        .output()
+    #[cfg(windows)]
     {
-        Ok(out) if out.status.success() => {
-            notes.push("Ran `systemctl --user daemon-reload`".to_string());
-        }
-        Ok(out) => {
-            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            notes.push(format!(
-                "Warning: `systemctl --user daemon-reload` exited with {}: {}",
-                out.status, stderr
-            ));
-        }
-        Err(err) => {
-            notes.push(format!(
-                "Note: skipped `systemctl --user daemon-reload` ({err})"
-            ));
-            return Ok(notes);
-        }
+        let _ = (cfg, unit_path, enable_now);
+        return Err(windows_systemd_unavailable());
     }
+    #[cfg(not(windows))]
+    {
+        let parent = unit_path
+            .parent()
+            .ok_or_else(|| "systemd unit path has no parent directory".to_string())?;
+        std::fs::create_dir_all(parent)
+            .map_err(|err| format!("failed to create directory {}: {err}", parent.display()))?;
 
-    if enable_now {
-        let out = Command::new("systemctl")
-            .args(["--user", "enable", "--now", "pc.service"])
+        let rendered = render_unit(cfg);
+        std::fs::write(unit_path, &rendered)
+            .map_err(|err| format!("failed to write systemd unit to {}: {err}", unit_path.display()))?;
+
+        let mut notes = vec![format!("Wrote hardened unit to {}", unit_path.display())];
+
+        match Command::new("systemctl")
+            .args(["--user", "daemon-reload"])
             .output()
-            .map_err(|err| {
-                format!("failed to execute `systemctl --user enable --now pc.service`: {err}")
-            })?;
-        if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            return Err(format!(
-                "`systemctl --user enable --now pc.service` failed ({}): {}",
-                out.status, stderr
-            ));
+        {
+            Ok(out) if out.status.success() => {
+                notes.push("Ran `systemctl --user daemon-reload`".to_string());
+            }
+            Ok(out) => {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                notes.push(format!(
+                    "Warning: `systemctl --user daemon-reload` exited with {}: {}",
+                    out.status, stderr
+                ));
+            }
+            Err(err) => {
+                notes.push(format!(
+                    "Note: skipped `systemctl --user daemon-reload` ({err})"
+                ));
+                return Ok(notes);
+            }
         }
-        notes.push("Enabled and started `pc.service`".to_string());
-    } else {
-        notes.push("Run `systemctl --user enable --now pc.service` to start it".to_string());
-    }
 
-    Ok(notes)
+        if enable_now {
+            let out = Command::new("systemctl")
+                .args(["--user", "enable", "--now", "pc.service"])
+                .output()
+                .map_err(|err| {
+                    format!("failed to execute `systemctl --user enable --now pc.service`: {err}")
+                })?;
+            if !out.status.success() {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                return Err(format!(
+                    "`systemctl --user enable --now pc.service` failed ({}): {}",
+                    out.status, stderr
+                ));
+            }
+            notes.push("Enabled and started `pc.service`".to_string());
+        } else {
+            notes.push("Run `systemctl --user enable --now pc.service` to start it".to_string());
+        }
+
+        Ok(notes)
+    }
 }
 
 fn quote_systemd_arg(path: &Path) -> String {
@@ -247,5 +270,27 @@ mod tests {
         assert!(unit.contains("\"/srv/my code\""));
         assert!(unit.contains("/var/lib/pc"));
         assert!(!unit.contains("/srv/docs"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_systemd_points_at_task_scheduler() {
+        let path_err = default_unit_path().err().unwrap_or_default();
+        assert!(path_err.contains("systemd is only available on Linux"));
+        assert!(path_err.contains("Task Scheduler"));
+        assert!(path_err.contains("Startup folder"));
+        assert!(path_err.contains("pc.exe up --no-tui"));
+
+        let cfg = SystemdUnitConfig {
+            binary_path: std::path::PathBuf::from(r"C:\pc\pc.exe"),
+            config_path: None,
+            data_dir: std::path::PathBuf::from(r"C:\pc\data"),
+            read_write_paths: Vec::new(),
+            working_directory: None,
+        };
+        let install_err = install_user_service(&cfg, std::path::Path::new(r"C:\pc\pc.service"), true)
+            .err()
+            .unwrap_or_default();
+        assert_eq!(install_err, path_err);
     }
 }
