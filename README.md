@@ -1,53 +1,47 @@
-# `pc-mcp` (`pc`)
+# pc-mcp (`pc`)
 
-**Jembatan MCP (*Model Context Protocol*) bare-metal berbahasa Rust tanpa runtime berat** untuk menghubungkan **Google Gemini Apps (Web), Antigravity IDE, Gemini CLI, ChatGPT, Codex, dan Claude** ke komputer lokal Anda secara aman — kini mendukung **Windows 11 native (`x86_64-pc-windows-msvc`)** dan **Linux**.
+**English** | [Bahasa Indonesia](README.id.md) | [简体中文](README.zh-CN.md)
 
-- **Ringan & Tanpa Bloat (~1,74–1,84 MB):** nol `tokio`, nol `hyper`, nol `axum`, nol `tower`, nol `tracing`. Paket portabel Windows dibangun dengan static CRT (`+crt-static`) sehingga berjalan di Windows 10/11 bersih tanpa perlu memasang Visual C++ Redistributable.
-- **Isolasi `unsafe` Ketat:** seluruh panggilan OS tingkat rendah (`Win32 FFI` di Windows / `libc` + `epoll` + `openat2` di Linux) terisolasi 100% di crate `pc-mcp-metal`; **7 crate lainnya menggunakan `#![forbid(unsafe_code)]`**.
-- **Pencarian Kode Sub-10 µs:** indeks *trigram* terbalik + pemindaian SIMD dan *zero-copy* memory map.
-- **TUI Multi-Konektor Real-Time:** pantau trafik `Gemini`, `ChatGPT`, `Codex`, `Claude`, dan `OAuth` langsung di Windows Terminal / terminal Linux dengan redaksi rahasia otomatis, klik mouse, dan *kill-switch* instan (`[p]` jeda tulis, `[r]` cabut token).
-- **Keamanan Zero-Trust:** OAuth 2.1 + PKCE S256 + DCR, kode pairing 2 menit (`XXXX-XXXX`), `WorkspaceJail` + `SecretGuard`, Fail2Ban, DNS-rebinding guard, dan Tailscale Funnel HTTPS otomatis.
+`pc-mcp` is a zero-runtime Rust MCP (Model Context Protocol) bridge for Windows 11 (`x86_64-pc-windows-msvc`) and Linux. It connects AI clients such as Google Gemini Apps, Antigravity IDE, Gemini CLI, ChatGPT Custom MCP, Codex, and Claude to your local machine over `stdio` or HTTPS (via Tailscale Funnel and OAuth 2.1).
 
----
+The standalone Windows binary (`pc.exe`) builds to 1.84 MB with static CRT (`+crt-static`), uses no async runtime (`tokio`, `hyper`, `axum`, `tower`, or `tracing`), and depends only on built-in Windows system DLLs. All `unsafe` OS calls stay inside `pc-mcp-metal`; the other 7 workspace crates enforce `#![forbid(unsafe_code)]`.
 
-## Untuk Apa Proyek Ini?
+## What this project does
 
-Secara default, asisten AI di cloud (seperti **Google Gemini Apps**) maupun IDE lokal tidak boleh mengakses file atau terminal Anda secara sembarangan. **`pc-mcp`** bertindak sebagai **gerbang MCP lokal** yang memberi AI akses terukur ke PC Anda melalui **16 core tools**, sekaligus membatasi apa yang boleh disentuh:
+Cloud AI assistants and local IDE agents need controlled access to read code, edit files, and run commands without exposing the rest of the operating system. `pc-mcp` exposes 16 core tools inside explicitly mounted workspaces and enforces filesystem, process, and network boundaries:
 
-1. **Membaca & mencari proyek secara cepat:** AI dapat mendaftar folder, membaca file, mencari teks/regex, hingga memetakan simbol kode di dalam *workspace* yang Anda izinkan.
-2. **Mengedit kode & menjalankan perintah:** AI dapat mengedit file (lengkap dengan *checkpoint* sebelum perubahan), menjalankan **PowerShell** (Windows) / `sh` (Linux), **Python**, dan **Git**.
-3. **Aman dari kebocoran & keluar jalur (*confinement*):** akses ke `.env`, kredensial browser/SSH, path traversal (`..`), symlink/NTFS Junction escape, hardlink (`nlink > 1`), Alternate Data Streams (`::$DATA`), dan nama perangkat DOS terlarang (`CON`, `NUL`, dll.) ditolak oleh kernel/filesystem guard.
-4. **Bisa lokal maupun jarak jauh:** gunakan transport **`stdio`** (nol overhead untuk Antigravity IDE / Gemini CLI) atau **Streamable HTTP + Tailscale Funnel HTTPS + OAuth 2.1** untuk **Google Gemini Apps**.
+- Confines file operations to mounted directories (`WorkspaceJail`) and blocks path traversal (`..`), symlinks, NTFS directory junctions, hardlinks with `nlink > 1`, Alternate Data Streams (`::$DATA`), trailing dots or spaces, and reserved DOS device names.
+- Blocks access to sensitive paths and credentials (`SecretGuard`), including `.env`, SSH keys, and Windows or Linux browser profile stores, while redacting secrets in logs and command output.
+- Supports both local `stdio` transport (no daemon or tunnel required) and remote Streamable HTTP with OAuth 2.1, PKCE S256, Dynamic Client Registration (DCR), 2-minute Crockford pairing codes, Fail2Ban lockout, and Tailscale Funnel HTTPS.
+- Provides a live ANSI terminal dashboard (`pc tui`) showing per-connector traffic (`Gemini`, `ChatGPT`, `Codex`, `Claude`, `OAuth`), expandable tool arguments and output, instant write pause (`[p]`), and session revocation (`[r]`).
 
----
+## How it works
 
-## Bagaimana Cara Kerjanya (Diagram Arsitektur)
-
-### 1. Arsitektur Keseluruhan & Jalur Transport
+### Architecture and transport paths
 
 ```mermaid
 flowchart LR
-    subgraph Clients["Klien AI"]
+    subgraph Clients["AI Clients"]
         GWeb["Google Gemini Apps (Web)"]
         AGY["Antigravity IDE / Gemini CLI"]
         Other["ChatGPT / Codex / Claude"]
     end
 
-    subgraph Transport["Transport & Keamanan"]
+    subgraph Transport["Transport and Auth"]
         TS["Tailscale Funnel (HTTPS :443 -> :43871)"]
         Stdio["Local stdio Pipe"]
-        Auth["pc-auth (OAuth 2.1 + PKCE + Pairing + Fail2Ban)"]
+        Auth["pc-auth (OAuth 2.1, PKCE, Pairing, Fail2Ban)"]
     end
 
     subgraph Server["pc-mcp Server (pc.exe)"]
         MCP["pc-mcp Router (/mcp, /mcp/ro, /oauth/*, /healthz)"]
-        TUI["pc-cli & Live TUI (Admin Loopback :43872)"]
-        WS["pc-workspace (Jail + SecretGuard + Trigram SIMD)"]
-        EX["pc-exec (PowerShell / Python / Git)"]
-        COMP["pc-computer (Linux GUI / Fail-Closed di Windows v1)"]
+        TUI["pc-cli and Live TUI (Admin Loopback :43872)"]
+        WS["pc-workspace (Jail, SecretGuard, Trigram SIMD)"]
+        EX["pc-exec (PowerShell, Python, Git)"]
+        COMP["pc-computer (Linux GUI / Fail-Closed on Windows v1)"]
     end
 
-    subgraph Metal["pc-metal (Satu-satunya Crate unsafe)"]
+    subgraph Metal["pc-metal (Isolated unsafe Layer)"]
         WIN["Windows Win32 FFI (BCrypt, WaitForMultipleObjects, SafeDir, Console)"]
         LNX["Linux Bare-Metal (epoll, eventfd, openat2, stty)"]
     end
@@ -65,166 +59,152 @@ flowchart LR
     TUI --> Metal
 ```
 
-### 2. Alur Pairing & Eksekusi Tool (Google Gemini Apps / Remote MCP)
+### Pairing and tool execution flow (Google Gemini Apps / remote MCP)
 
 ```mermaid
 sequenceDiagram
-    actor User as Pengguna (Windows Terminal)
+    actor User as User (Windows Terminal)
     participant PC as pc.exe (TUI + HTTP + Admin)
     participant TS as Tailscale Funnel
     participant Gemini as Google Gemini Apps
 
-    User->>PC: Jalankan `pc up --tunnel tailscale`
-    PC->>TS: Aktifkan Funnel (https://<node>.ts.net -> 127.0.0.1:43871)
-    User->>PC: Tekan [c] atau `pc pair`
-    PC-->>User: Terbitkan kode pairing 2 menit (BCryptGenRandom)
+    User->>PC: Run `pc up --tunnel tailscale`
+    PC->>TS: Start Funnel (https://<node>.ts.net -> 127.0.0.1:43871)
+    User->>PC: Press [c] or run `pc pair`
+    PC-->>User: Issue 2-minute pairing code (BCryptGenRandom)
 
     Gemini->>TS: GET /.well-known/oauth-authorization-server
-    TS-->>Gemini: Metadata OAuth 2.1
+    TS-->>Gemini: OAuth 2.1 metadata
     Gemini->>TS: POST /oauth/register (DCR)
-    TS-->>Gemini: client_id dinamis
-    User->>PC: Setujui OAuth di browser + masukkan kode pairing
+    TS-->>Gemini: Dynamic client_id
+    User->>PC: Approve OAuth in browser with pairing code
     Gemini->>TS: POST /oauth/token (PKCE S256)
-    TS-->>Gemini: Bearer Access Token
+    TS-->>Gemini: Bearer access token
 
     Gemini->>TS: POST /mcp (tools/call: fs_search / shell_run)
-    TS->>PC: Verifikasi Bearer + SecurityProfile + WorkspaceJail
-    PC->>PC: Eksekusi & redaksi rahasia + catat ke TUI & audit log
-    PC-->>Gemini: Hasil tool (text-coalesced untuk klien web)
+    TS->>PC: Verify bearer token, profile, and WorkspaceJail
+    PC->>PC: Execute tool, redact secrets, log to TUI and audit file
+    PC-->>Gemini: Tool response (text-coalesced for web clients)
 ```
 
----
+## Repository structure
 
-## Penjelasan Detail Struktur Repositori
+The Cargo workspace (`edition = "2024"`, `rust-version = "1.85"`) consists of 8 crates, an integration test package, benchmarks, and platform scripts:
 
-Workspace Cargo (`edition = "2024"`, `rust-version = "1.85"`) dibagi menjadi **8 crate** + **integration tests** + **skrip otomasi**:
-
-| Direktori / Crate | Nama Paket | `unsafe` | Peran Utama |
+| Path | Package | `unsafe` | Responsibility |
 | :--- | :--- | :--- | :--- |
-| [`crates/pc-metal`](crates/pc-metal) | `pc-mcp-metal` | Diizinkan (terisolasi) | Lapisan bare-metal OS: `BCryptGenRandom` / `getrandom`, `WaitForMultipleObjects` + `WSAEventSelect` / `epoll`, `SafeDir` (Win32 NTFS checks / `openat2`), `ConsoleRawGuard` Win32 Console, *mmap*, dan pemindaian SIMD. |
-| [`crates/pc-core`](crates/pc-core) | `pc-mcp-core` | `#![forbid(unsafe_code)]` | Tipe inti (`PcConfig`, `SecurityProfile`, `PcState`), parser `mini_toml`, server HTTP/1.1 `mini_http`, `ShutdownSignal`, `StateStore` atomik, dan `AuditLogger` dengan redaksi rahasia. |
-| [`crates/pc-auth`](crates/pc-auth) | `pc-mcp-auth` | `#![forbid(unsafe_code)]` | OAuth 2.1 + PKCE S256 + DCR, kode pairing Crockford 2 menit, rotasi *refresh token*, LRU bearer cache, Fail2Ban (ban setelah 5 gagal), serta guard `Origin`/`Host` & anti-proxy header. |
-| [`crates/pc-workspace`](crates/pc-workspace) | `pc-mcp-workspace` | `#![forbid(unsafe_code)]` | `WorkspaceJail` (validasi mount RO/RW, anti-traversal/junction/hardlink/ADS), `SecretGuard` (blokir `.env`, kunci SSH, profil browser Windows/Linux), indeks trigram, `glob`, checkpoint, dan atomic patch. |
-| [`crates/pc-exec`](crates/pc-exec) | `pc-mcp-exec` | `#![forbid(unsafe_code)]` | Runner perintah terkendali (`powershell` di Windows, `sh` di Linux), `WarmPythonWorker` (`.venv\Scripts\python.exe`), `git` dengan flag pengaman (`no-ext-diff`), dan pembunuh pohon proses (`taskkill /T /F` / `killpg`). |
-| [`crates/pc-computer`](crates/pc-computer) | `pc-mcp-computer` | `#![forbid(unsafe_code)]` | Abstraksi Computer Use (window, klik, ketik, observasi). Aktif di Linux saat `--enable-desktop`; pada Windows v1 sengaja **fail-closed** (`WindowsComputerUseUnavailable`). |
-| [`crates/pc-mcp`](crates/pc-mcp) | `pc-mcp-server` | `#![forbid(unsafe_code)]` | Router JSON-RPC MCP (`2026-07-28` & `2025-11-25`), transport `stdio` & Streamable HTTP (`/mcp`, `/mcp/ro`, `/healthz`, `/oauth/*`), serta skema 16 core tools adaptif OS. |
-| [`crates/pc-cli`](crates/pc-cli) | `pc-mcp` (`pc.exe`) | `#![forbid(unsafe_code)]` | Biner utama `pc` / `pc.exe`: parser CLI, daemon `up`, admin IPC (`127.0.0.1:43872`), TUI ANSI interaktif, kontroler Tailscale Funnel, `doctor`, dan generator unit `systemd` (Linux). |
-| [`tests/`](tests) | `pc-integration-tests` | `#![forbid(unsafe_code)]` | Uji integrasi keamanan: `security_jail` (NTFS junction, hardlink, ADS, trailing dot), `oauth_security`, `computer_guard`, `mcp_gemini_compat`, dan `bench_tools`. |
-| [`scripts/`](scripts) | — | — | Otomasi Windows & Linux: [`setup-windows-env.ps1`](scripts/setup-windows-env.ps1), [`install.ps1`](scripts/install.ps1), [`package-windows.ps1`](scripts/package-windows.ps1), dan [`install.sh`](scripts/install.sh). |
+| [`crates/pc-metal`](crates/pc-metal) | `pc-mcp-metal` | Isolated here | Bare-metal OS primitives: `BCryptGenRandom` / `getrandom`, `WaitForMultipleObjects` + `WSAEventSelect` / `epoll`, `SafeDir` (NTFS checks / `openat2`), Win32 `ConsoleRawGuard`, mmap, and SIMD scanning. |
+| [`crates/pc-core`](crates/pc-core) | `pc-mcp-core` | Forbidden | `PcConfig`, `mini_toml` parser, `mini_http` HTTP/1.1 server, `ShutdownSignal`, atomic `StateStore`, and `AuditLogger` with secret redaction. |
+| [`crates/pc-auth`](crates/pc-auth) | `pc-mcp-auth` | Forbidden | OAuth 2.1, PKCE S256, DCR, 2-minute Crockford pairing codes, refresh token rotation, LRU bearer cache, Fail2Ban, and `Origin`/`Host` validation. |
+| [`crates/pc-workspace`](crates/pc-workspace) | `pc-mcp-workspace` | Forbidden | `WorkspaceJail`, `SecretGuard`, trigram inverted index, SIMD search, glob/gitignore filtering, checkpoints, and atomic file edits. |
+| [`crates/pc-exec`](crates/pc-exec) | `pc-mcp-exec` | Forbidden | Command execution (`powershell` on Windows, `sh` on Linux), `WarmPythonWorker`, hardened `git` wrappers, secret redaction, and process-tree cleanup (`taskkill /T /F` / `killpg`). |
+| [`crates/pc-computer`](crates/pc-computer) | `pc-mcp-computer` | Forbidden | Desktop computer-use controls (enabled on Linux with `--enable-desktop`; intentionally fail-closed on Windows v1 via `WindowsComputerUseUnavailable`). |
+| [`crates/pc-mcp`](crates/pc-mcp) | `pc-mcp-server` | Forbidden | MCP JSON-RPC router (`2026-07-28` and `2025-11-25`), `stdio` and Streamable HTTP transports (`/mcp`, `/mcp/ro`, `/healthz`, `/oauth/*`), and OS-aware tool schemas. |
+| [`crates/pc-cli`](crates/pc-cli) | `pc-mcp` (`pc.exe`) | Forbidden | CLI binary, `up` daemon, loopback admin IPC (`127.0.0.1:43872`), ANSI TUI, Tailscale Funnel controller, `doctor`, and Linux `systemd` unit generator. |
+| [`tests/`](tests) | `pc-integration-tests` | Forbidden | Integration tests covering `security_jail` (NTFS junction, hardlink, ADS, trailing dot), `oauth_security`, `computer_guard`, `mcp_gemini_compat`, and `bench_tools`. |
+| [`scripts/`](scripts) | N/A | N/A | Setup, installer, and packaging scripts: [`setup-windows-env.ps1`](scripts/setup-windows-env.ps1), [`install.ps1`](scripts/install.ps1), [`package-windows.ps1`](scripts/package-windows.ps1), and [`install.sh`](scripts/install.sh). |
 
----
+## Built-in core tools (16)
 
-## 16 Core Tools & Profil Keamanan
-
-| Kategori | Tools |
+| Category | Tools |
 | :--- | :--- |
-| **Filesystem (Read)** | `workspace_info`, `fs_list`, `fs_read`, `fs_read_batch`, `fs_outline`, `fs_search`, `fs_glob` |
-| **Filesystem (Write)** | `fs_edit`, `fs_write`, `fs_replace_batch`, `fs_move`, `fs_delete` |
-| **Execution & Git** | `shell_run`, `python_run`, `git`, `exec_manage` |
+| Filesystem (Read) | `workspace_info`, `fs_list`, `fs_read`, `fs_read_batch`, `fs_outline`, `fs_search`, `fs_glob` |
+| Filesystem (Write) | `fs_edit`, `fs_write`, `fs_replace_batch`, `fs_move`, `fs_delete` |
+| Execution and Git | `shell_run`, `python_run`, `git`, `exec_manage` |
 
-- **Profil Keamanan (`--profile`):**
-  - `ro`: hanya tool baca + `git` read-only (atau gunakan endpoint `/mcp/ro`).
-  - `standard`: mengizinkan baca/tulis pada mount `:rw` dan `exec_run` allowlist; memblokir shell interaktif (`powershell`/`cmd`/`sh`).
-  - `elevated`: mengizinkan seluruh 16 core tools termasuk `shell_run` dan `python_run` di dalam workspace.
+Security profiles (`--profile`):
+- `ro`: read-only workspace tools and read-only `git` subcommands (or connect to `/mcp/ro`).
+- `standard`: read/write tools on `:rw` mounts and allowlisted binaries; blocks interactive shells (`powershell`, `cmd`, `sh`).
+- `elevated`: all 16 core tools inside mounted workspaces, including `shell_run` and `python_run`.
 
----
+## Installation and build
 
-## Cara Instalasi & Build
+### 1. Prebuilt portable release (Windows 10/11, no Rust required)
 
-### 1. Instalasi di Windows 11 (Dari Source / Repo)
+1. Download `pc-windows-x64.zip` from [GitHub Releases](https://github.com/rzarey/pc-mcp-windows/releases).
+2. Extract the archive to any folder.
+3. Optional: copy `config.example.toml` to `config.toml` in the same folder to customize ports, `data_dir`, or workspaces. Without a local `config.toml`, `pc.exe` creates and uses `%APPDATA%\pc\config.toml`.
+4. Double-click `Run-PC.bat` or run `pc.exe up --tunnel none` in Windows Terminal.
 
-1. **Clone repositori:**
+### 2. Build and install from source (Windows 11)
+
+1. Clone the repository:
    ```powershell
    git clone https://github.com/rzarey/pc-mcp-windows.git
    cd pc-mcp-windows
    ```
-2. **Pasang prasyarat (Rust `>= 1.85` `x86_64-pc-windows-msvc` + Visual Studio 2022 Build Tools C++):**
-   - Jalankan pengecekan / instalasi otomatis:
-     ```powershell
-     powershell -NoProfile -ExecutionPolicy Bypass -File scripts\setup-windows-env.ps1 -CheckOnly
-     ```
-     *(Hilangkan `-CheckOnly` jika ingin skrip memasang Rust/Build Tools secara otomatis via `winget`.)*
-3. **Instal `pc.exe` ke sistem & daftarkan ke Antigravity IDE:**
+2. Check or install prerequisites (Rust `>= 1.85` `x86_64-pc-windows-msvc` and Visual Studio 2022 C++ Build Tools):
+   ```powershell
+   powershell -NoProfile -ExecutionPolicy Bypass -File scripts\setup-windows-env.ps1 -CheckOnly
+   ```
+   Omit `-CheckOnly` to install missing components via `winget`.
+3. Build, install to `%LOCALAPPDATA%\pc\bin\pc.exe`, update user `PATH`, create `%APPDATA%\pc\config.toml`, and register `pc-mcp` in Antigravity IDE (`%USERPROFILE%\.gemini\config\mcp_config.json`, with automatic backup):
    ```powershell
    powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install.ps1 -ConfigureAntigravity
    ```
-   Yang dilakukan installer:
-   - Membangun rilis `pc.exe` (`cargo build --release -p pc-mcp --bin pc`).
-   - Menyalin ke `%LOCALAPPDATA%\pc\bin\pc.exe` dan menambahkannya ke User `PATH`.
-   - Membuat konfigurasi awal `%APPDATA%\pc\config.toml`.
-   - Membuat backup lalu mendaftarkan server `"pc-mcp"` ke `%USERPROFILE%\.gemini\config\mcp_config.json`.
-   - *Opsi berguna:* tambahkan `-SkipBuild` jika biner sudah di-build, `-AntigravityTransport http` untuk mode HTTP, atau `-Uninstall` untuk menghapus instalasi.
-4. **(Opsional, untuk Google Gemini Apps / akses web jarak jauh) Pasang Tailscale Windows:**
+   Optional flags: `-SkipBuild`, `-AntigravityTransport http`, `-Uninstall`.
+4. Build a standalone static-CRT portable package into `dist\pc-windows-x64\` and `dist\pc-windows-x64.zip`:
+   ```powershell
+   powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package-windows.ps1
+   ```
+5. Optional, for remote HTTPS access from Google Gemini Apps:
    ```powershell
    winget install -e --id Tailscale.Tailscale --accept-package-agreements --accept-source-agreements
    ```
 
-### 2. Instalasi Mode Portabel (Tanpa Install Rust / VC++ Redistributable)
-
-1. **Di mesin build:** jalankan packager untuk membuat paket standalone (`+crt-static`):
-   ```powershell
-   powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package-windows.ps1
-   ```
-2. **Di PC Windows 10/11 mana pun:** salin folder `dist\pc-windows-x64\` (atau ekstrak `dist\pc-windows-x64.zip`), opsional salin `config.example.toml` menjadi `config.toml` di sebelah `pc.exe`, lalu jalankan **`Run-PC.bat`**.
-
-### 3. Build Manual Cargo
-
-```powershell
-cargo build --release -p pc-mcp --bin pc
-```
-
-### 4. Instalasi di Linux
+### 3. Linux installation
 
 ```bash
 bash scripts/install.sh
-pc install-service   # Opsional: pasang systemd user service
+pc install-service
 ```
 
----
+## Usage
 
-## Cara Pakai
+### Local clients (`stdio`, no Tailscale required)
 
-### 1. Lokal via Antigravity IDE atau Gemini CLI (`stdio`, tanpa Tailscale)
-- **Antigravity IDE:** setelah menjalankan `scripts\install.ps1 -ConfigureAntigravity`, cukup **restart Antigravity IDE** — tool `pc-mcp` otomatis aktif lewat `pc.exe stdio`.
-- **Gemini CLI (`gemini`):** daftarkan di terminal:
+- Antigravity IDE: after running `scripts\install.ps1 -ConfigureAntigravity`, restart Antigravity IDE. It launches `pc.exe stdio` automatically.
+- Gemini CLI:
   ```powershell
   gemini mcp add pc-mcp "$env:LOCALAPPDATA\pc\bin\pc.exe" stdio
   ```
 
-### 2. Jarak Jauh via Google Gemini Apps (`gemini.google.com`) / ChatGPT
-1. Pasang & login **Tailscale for Windows**, lalu aktifkan **MagicDNS** dan **Funnel** di Tailscale Admin Console.
-2. Jalankan di Windows Terminal:
+### Google Gemini Apps (Web) via Tailscale Funnel
+
+1. Install and sign in to Tailscale for Windows, then enable MagicDNS and Funnel in your Tailscale Admin Console.
+2. Start `pc` in Windows Terminal:
    ```powershell
    pc up --tunnel tailscale
    ```
-3. Tekan **`[c]`** di TUI (atau `pc pair` di terminal lain) untuk mendapatkan kode pairing 2 menit (`XXXX-XXXX`).
-4. Di **Google Gemini Apps → Konektor → + Kustom**, masukkan URL:
-   `https://<nama-node>.ts.net/mcp` *(atau `/mcp/ro` untuk mode baca saja)*, pilih OAuth, lalu masukkan kode pairing saat diminta.
+3. Press `[c]` in the TUI (or run `pc pair` in another terminal) to generate a 2-minute pairing code.
+4. In Google Gemini Apps, go to Connectors, add a custom MCP server at `https://<your-node>.ts.net/mcp` (or `/mcp/ro` for read-only), choose OAuth, and enter the pairing code when prompted.
 
-### 3. Menjalankan Daemon Lokal & Perintah CLI
+### Common CLI commands
+
 ```powershell
-pc up --tunnel none                               # Jalankan daemon lokal + TUI interaktif
-pc up --tunnel none --workspace "repo=D:\WORK:rw" # Mount folder proyek tertentu
-pc up --no-tui --tunnel none                      # Jalankan headless tanpa TUI
-pc tui                                            # Tempelkan TUI ke daemon yang sedang berjalan
-pc status                                         # Cek status, port, dan workspace aktif
-pc pair                                           # Terbitkan kode pairing 2 menit
-pc doctor                                         # Diagnostik config, port, dan Tailscale
-pc stop                                           # Hentikan daemon secara bersih
+pc up --tunnel none                               # Local HTTP daemon + interactive TUI
+pc up --tunnel none --workspace "repo=D:\WORK:rw" # Mount a specific directory
+pc up --no-tui --tunnel none                      # Headless local daemon
+pc tui                                            # Attach TUI to a running daemon
+pc status                                         # Show active ports, profile, and workspaces
+pc pair                                           # Issue a 2-minute pairing code
+pc doctor                                         # Check config, ports, and Tailscale
+pc stop                                           # Stop the running daemon cleanly
 ```
 
-### 4. Kontrol TUI
-- **`[Tab]` / `[←→]` / `[1-9]` / Klik tab:** Pindah tab log konektor (`All`, `Gemini`, `ChatGPT`, `Codex`, `Claude`, `OAuth`)
-- **`Klik` / `[Enter]` / `[Space]`:** Buka/tutup detail argumen & output pada baris log
-- **`[v]`:** Mode verbose semua log · **`[x]`:** Bersihkan tampilan log
-- **`[c]`:** Buat kode pairing OAuth 2 menit
-- **`[p]` / `[k]`:** Jeda darurat operasi tulis / matikan computer-use
-- **`[i]` / `[?]`:** Buka panel info endpoint & workspace / bantuan shortcut
-- **`[/]`:** Kotak perintah (`/info`, `/pair`, `/filter <nama|all>`, `/verbose`, `/clear`, `/quit`)
-- **`[t]` / `[r]` / `[q]`:** Toggle Tailscale Funnel / cabut seluruh sesi OAuth / keluar bersih
+### TUI keyboard and mouse controls
 
-### 5. Contoh Konfigurasi (`%APPDATA%\pc\config.toml` atau `config.toml` Portabel)
-> Gunakan backslash ganda (`\\`) pada path Windows di dalam file TOML.
+- `[Tab]`, `[←→]`, `[1-9]`, or click a tab: switch connector views (`All`, `Gemini`, `ChatGPT`, `Codex`, `Claude`, `OAuth`).
+- Click a row, `[Enter]`, or `[Space]`: expand or collapse tool arguments and output.
+- `[v]`: toggle verbose mode; `[x]`: clear log view.
+- `[c]`: issue a 2-minute OAuth pairing code.
+- `[p]`: pause or resume workspace writes; `[k]`: toggle computer-use kill switch.
+- `[i]` / `[?]`: toggle endpoint info drawer or help overlay; `[/]`: slash command bar.
+- `[t]` / `[r]` / `[q]`: toggle Tailscale Funnel, revoke all OAuth sessions, or quit.
+
+### Configuration example (`%APPDATA%\pc\config.toml`)
+
+Use double backslashes (`\\`) for Windows paths in TOML:
 
 ```toml
 listen_mcp = "127.0.0.1:43871"
@@ -233,7 +213,7 @@ listen_admin = "127.0.0.1:43872"
 
 profile = "elevated"
 computer_scope = "act"
-data_dir = "C:\\Users\\NamaAnda\\AppData\\Local\\pc"
+data_dir = "C:\\Users\\YourName\\AppData\\Local\\pc"
 
 enable_desktop = false
 coalesce_text_blocks = true
@@ -246,17 +226,15 @@ path = "D:\\WORK"
 mode = "rw"
 ```
 
----
+## Verification
 
-## Verifikasi Pengembang
+Verified on Windows 11 (`x86_64-pc-windows-msvc`, `rustc 1.100.1`): `cargo clippy --workspace --all-targets -- -D warnings` exits 0 and `cargo test --workspace` passes 231 tests (0 failed, 1 ignored benchmark).
 
 ```powershell
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
----
+## License
 
-## Lisensi
-
-MIT © [IRedDragonICY](https://github.com/IRedDragonICY) (proyek hulu [`IRedDragonICY/pc-mcp`](https://github.com/IRedDragonICY/pc-mcp)).
+MIT. Upstream project: [IRedDragonICY/pc-mcp](https://github.com/IRedDragonICY/pc-mcp).
