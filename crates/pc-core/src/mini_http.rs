@@ -27,6 +27,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(unix)]
 use pc_metal::epoll_rt::{EpollEvent, EpollReactor};
 
 use crate::sync::ShutdownSignal;
@@ -42,7 +43,9 @@ const MAX_CHUNK_LINE_BYTES: usize = 4096;
 #[cfg(unix)]
 const MAX_CLIENT_RESPONSE_BODY_BYTES: usize = 64 * 1024 * 1024;
 
+#[cfg(unix)]
 const TOKEN_LISTENER: u64 = 1;
+#[cfg(unix)]
 const TOKEN_SHUTDOWN: u64 = 2;
 
 /// HTTP status code wrapper.
@@ -319,71 +322,114 @@ where
     let handler = Arc::new(handler);
     listener.set_nonblocking(true)?;
 
-    let reactor = EpollReactor::new()?;
-    reactor.add(listener.as_raw_fd(), TOKEN_LISTENER, EpollReactor::READABLE)?;
-    let shutdown_fd = shutdown.as_raw_fd();
-    if shutdown_fd >= 0 {
-        reactor.add(shutdown_fd, TOKEN_SHUTDOWN, EpollReactor::READABLE)?;
-    }
-
-    let mut events: Vec<EpollEvent> = Vec::with_capacity(16);
-
-    loop {
-        if shutdown.is_triggered() {
-            break;
+    #[cfg(unix)]
+    {
+        let reactor = EpollReactor::new()?;
+        reactor.add(listener.as_raw_fd(), TOKEN_LISTENER, EpollReactor::READABLE)?;
+        let shutdown_fd = shutdown.as_raw_fd();
+        if shutdown_fd >= 0 {
+            reactor.add(shutdown_fd, TOKEN_SHUTDOWN, EpollReactor::READABLE)?;
         }
 
-        let n = reactor.wait(&mut events, 250)?;
-        let mut listener_ready = false;
-        for ev in &events[..n] {
-            if ev.token == TOKEN_SHUTDOWN {
-                return Ok(());
-            }
-            if ev.token == TOKEN_LISTENER {
-                listener_ready = true;
-            }
-        }
-
-        if shutdown.is_triggered() {
-            break;
-        }
-        if !listener_ready {
-            continue;
-        }
+        let mut events: Vec<EpollEvent> = Vec::with_capacity(16);
 
         loop {
             if shutdown.is_triggered() {
+                break;
+            }
+
+            let n = reactor.wait(&mut events, 250)?;
+            let mut listener_ready = false;
+            for ev in &events[..n] {
+                if ev.token == TOKEN_SHUTDOWN {
+                    return Ok(());
+                }
+                if ev.token == TOKEN_LISTENER {
+                    listener_ready = true;
+                }
+            }
+
+            if shutdown.is_triggered() {
+                break;
+            }
+            if !listener_ready {
+                continue;
+            }
+
+            if accept_pending_tcp(&listener, max_body_bytes, &shutdown, &handler)? {
                 return Ok(());
             }
-            match listener.accept() {
-                Ok((stream, remote_addr)) => {
-                    let _ = stream.set_nonblocking(false);
-                    let _ = stream.set_nodelay(true);
-                    let _ = stream.set_read_timeout(Some(IDLE_READ_TIMEOUT));
-                    let _ = stream.set_write_timeout(Some(IDLE_READ_TIMEOUT));
-                    let handler = Arc::clone(&handler);
-                    let _ = std::thread::Builder::new()
-                        .name("pc-http".into())
-                        .spawn(move || {
-                            handle_connection(
-                                stream,
-                                Some(remote_addr),
-                                max_body_bytes,
-                                handler,
-                                |s| {
-                                    let _ = s.shutdown(Shutdown::Both);
-                                },
-                            );
-                        });
-                }
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
-                Err(err) if is_transient_accept_error(&err) => continue,
-                Err(err) => return Err(err),
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        let Some(shutdown_event) = shutdown.event_fd() else {
+            return Err(io::Error::other("shutdown event is unavailable"));
+        };
+
+        loop {
+            if shutdown.is_triggered() {
+                break;
+            }
+
+            let ready =
+                pc_metal::epoll_rt::wait_tcp_accept_or_shutdown(&listener, shutdown_event, 250)?;
+            if shutdown.is_triggered() {
+                break;
+            }
+            if !ready {
+                continue;
+            }
+
+            if accept_pending_tcp(&listener, max_body_bytes, &shutdown, &handler)? {
+                return Ok(());
             }
         }
     }
 
     Ok(())
+}
+
+fn accept_pending_tcp<F>(
+    listener: &TcpListener,
+    max_body_bytes: usize,
+    shutdown: &ShutdownSignal,
+    handler: &Arc<F>,
+) -> io::Result<bool>
+where
+    F: Fn(Request) -> Response + Send + Sync + 'static,
+{
+    loop {
+        if shutdown.is_triggered() {
+            return Ok(true);
+        }
+        match listener.accept() {
+            Ok((stream, remote_addr)) => {
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_nodelay(true);
+                let _ = stream.set_read_timeout(Some(IDLE_READ_TIMEOUT));
+                let _ = stream.set_write_timeout(Some(IDLE_READ_TIMEOUT));
+                let handler = Arc::clone(handler);
+                let _ = std::thread::Builder::new()
+                    .name("pc-http".into())
+                    .spawn(move || {
+                        handle_connection(
+                            stream,
+                            Some(remote_addr),
+                            max_body_bytes,
+                            handler,
+                            |s| {
+                                let _ = s.shutdown(Shutdown::Both);
+                            },
+                        );
+                    });
+            }
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => return Ok(false),
+            Err(err) if is_transient_accept_error(&err) => continue,
+            Err(err) => return Err(err),
+        }
+    }
 }
 
 /// Serves HTTP/1.1 requests over a Unix domain socket listener until `shutdown` is triggered.

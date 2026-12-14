@@ -9,7 +9,7 @@ use crate::policy::{ComputerScope, SecurityProfile, WorkspaceMount};
 
 /// Default allowlisted executables for `pc-exec`.
 pub const DEFAULT_EXEC_ALLOWLIST: &[&str] = &[
-    "git", "cargo", "rustc", "pytest", "python3", "npm", "pnpm", "bun", "go", "make",
+    "git", "cargo", "rustc", "pytest", "python3", "python", "npm", "pnpm", "bun", "go", "make",
 ];
 
 fn default_listen_mcp() -> SocketAddr {
@@ -21,14 +21,27 @@ fn default_listen_admin() -> SocketAddr {
 }
 
 fn default_data_dir() -> PathBuf {
-    if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
-        if !xdg.trim().is_empty() {
-            return PathBuf::from(xdg).join("pc");
+    #[cfg(windows)]
+    {
+        for key in ["LOCALAPPDATA", "APPDATA", "USERPROFILE"] {
+            if let Ok(val) = std::env::var(key) {
+                if !val.trim().is_empty() {
+                    return PathBuf::from(val).join("pc");
+                }
+            }
         }
     }
-    if let Ok(home) = std::env::var("HOME") {
-        if !home.trim().is_empty() {
-            return PathBuf::from(home).join(".local").join("share").join("pc");
+    #[cfg(not(windows))]
+    {
+        if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
+            if !xdg.trim().is_empty() {
+                return PathBuf::from(xdg).join("pc");
+            }
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            if !home.trim().is_empty() {
+                return PathBuf::from(home).join(".local").join("share").join("pc");
+            }
         }
     }
     PathBuf::from("./pc-data")

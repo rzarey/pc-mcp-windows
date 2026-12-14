@@ -61,8 +61,10 @@ mod tests {
     fn effective_profile_is_strictly_monotonic() {
         let store = Arc::new(StateStore::open_in_memory().expect("in-memory store"));
         let audit = Arc::new(AuditLogger::noop());
-        let mut cfg = PcConfig::default();
-        cfg.profile = SecurityProfile::Elevated;
+        let cfg = PcConfig {
+            profile: SecurityProfile::Elevated,
+            ..Default::default()
+        };
         let state = PcState::new(cfg, store, audit);
 
         let profiles = [
@@ -90,9 +92,11 @@ mod tests {
         }
 
         // Verify writes_paused caps effective_profile to ReadOnly.
-        let mut elevated_cfg = PcConfig::default();
-        elevated_cfg.profile = SecurityProfile::Elevated;
-        elevated_cfg.computer_scope = ComputerScope::Act;
+        let elevated_cfg = PcConfig {
+            profile: SecurityProfile::Elevated,
+            computer_scope: ComputerScope::Act,
+            ..Default::default()
+        };
         state.reload_config(elevated_cfg);
 
         let elevated_caller = test_caller(SecurityProfile::Elevated, ComputerScope::Act);

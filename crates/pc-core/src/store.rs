@@ -289,7 +289,7 @@ impl StateStore {
     pub fn list_oauth_clients(&self) -> Result<Vec<OAuthClientRecord>, PcError> {
         self.read(|data| {
             let mut clients = data.oauth_clients.clone();
-            clients.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+            clients.sort_by_key(|a| std::cmp::Reverse(a.created_at));
             Ok(clients)
         })
     }
@@ -413,7 +413,7 @@ impl StateStore {
                 .filter(|g| g.revoked_at.is_none())
                 .cloned()
                 .collect();
-            grants.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+            grants.sort_by_key(|a| std::cmp::Reverse(a.created_at));
             Ok(grants)
         })
     }
@@ -593,7 +593,7 @@ impl StateStore {
                     .collect(),
                 None => data.checkpoints.clone(),
             };
-            results.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+            results.sort_by_key(|a| std::cmp::Reverse(a.created_at));
             results.truncate(limit);
             Ok(results)
         })
