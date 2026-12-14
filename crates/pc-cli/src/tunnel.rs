@@ -579,17 +579,14 @@ fn is_executable_file(path: &Path) -> bool {
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
     };
-    if !meta.is_file() {
-        return false;
-    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
+        meta.is_file() && meta.permissions().mode() & 0o111 != 0
     }
     #[cfg(not(unix))]
     {
-        true
+        meta.is_file()
     }
 }
 
@@ -610,10 +607,13 @@ mod tests {
 
     #[test]
     fn validates_public_origin_https_only() {
-        let (origin, host) = validate_public_origin("https://ireddragonicy.tailb7d731.ts.net/")
-            .expect("valid https origin");
-        assert_eq!(origin, "https://ireddragonicy.tailb7d731.ts.net");
-        assert_eq!(host, "ireddragonicy.tailb7d731.ts.net");
+        assert_eq!(
+            validate_public_origin("https://ireddragonicy.tailb7d731.ts.net/"),
+            Ok((
+                "https://ireddragonicy.tailb7d731.ts.net".to_string(),
+                "ireddragonicy.tailb7d731.ts.net".to_string(),
+            ))
+        );
         assert!(validate_public_origin("http://insecure.example.com").is_err());
         assert!(validate_public_origin("https://user:pass@example.com").is_err());
     }

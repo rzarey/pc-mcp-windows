@@ -139,7 +139,7 @@ pub fn install_user_service(
     #[cfg(windows)]
     {
         let _ = (cfg, unit_path, enable_now);
-        return Err(windows_systemd_unavailable());
+        Err(windows_systemd_unavailable())
     }
     #[cfg(not(windows))]
     {
@@ -244,20 +244,22 @@ mod tests {
 
     #[test]
     fn excludes_read_only_workspaces_from_read_write_paths() {
-        let mut pc_cfg = PcConfig::default();
-        pc_cfg.data_dir = PathBuf::from("/var/lib/pc");
-        pc_cfg.workspaces = vec![
-            WorkspaceMount {
-                alias: "docs".to_string(),
-                path: PathBuf::from("/srv/docs"),
-                mode: MountMode::ReadOnly,
-            },
-            WorkspaceMount {
-                alias: "code".to_string(),
-                path: PathBuf::from("/srv/my code"),
-                mode: MountMode::ReadWrite,
-            },
-        ];
+        let pc_cfg = PcConfig {
+            data_dir: PathBuf::from("/var/lib/pc"),
+            workspaces: vec![
+                WorkspaceMount {
+                    alias: "docs".to_string(),
+                    path: PathBuf::from("/srv/docs"),
+                    mode: MountMode::ReadOnly,
+                },
+                WorkspaceMount {
+                    alias: "code".to_string(),
+                    path: PathBuf::from("/srv/my code"),
+                    mode: MountMode::ReadWrite,
+                },
+            ],
+            ..Default::default()
+        };
 
         let unit_cfg = SystemdUnitConfig::from_pc_config(
             PathBuf::from("/usr/bin/pc"),
