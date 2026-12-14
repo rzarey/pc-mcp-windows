@@ -22,5 +22,6 @@ dist/
 
 # OS & editor temporary files
 .DS_Store
+.gemini/
 *.swp
 *.tmp
