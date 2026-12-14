@@ -98,13 +98,30 @@ impl SecretGuard {
             );
         }
 
+        if let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
+            push_root(&mut blocked_roots, PathBuf::from(appdata).join("pc"));
+        }
+        if let Some(local_appdata) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+            push_root(&mut blocked_roots, PathBuf::from(local_appdata).join("pc"));
+        }
+        if let Some(userprofile) = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
+            push_root(
+                &mut blocked_roots,
+                PathBuf::from(userprofile).join(".config").join("pc"),
+            );
+        }
+
         Self { blocked_roots }
     }
 
     /// Returns `true` if `path` (either workspace-relative or absolute) is denied.
     #[must_use]
     pub fn is_denied(&self, path: &Path) -> bool {
-        let abs = if path.is_absolute() { Some(path) } else { None };
+        let abs = if path.is_absolute() || path.has_root() {
+            Some(path)
+        } else {
+            None
+        };
         self.is_path_blocked(path, abs)
     }
 
@@ -112,10 +129,11 @@ impl SecretGuard {
     #[must_use]
     pub fn is_path_blocked(&self, rel_path: &Path, abs_path: Option<&Path>) -> bool {
         if let Some(abs) = abs_path {
+            let norm_abs = canonical_for_compare(abs);
             if self
                 .blocked_roots
                 .iter()
-                .any(|root| abs.starts_with(root))
+                .any(|root| norm_abs.starts_with(root))
             {
                 return true;
             }
@@ -146,7 +164,11 @@ impl SecretGuard {
             if a == ".git" && (b == "config" || b == "credentials") {
                 return true;
             }
-            if (a == "firefox" && b == "profiles") || (a == ".config" && b == "pc") {
+            if (a == "firefox" && b == "profiles")
+                || (a == ".config" && b == "pc")
+                || (a == "google" && b == "chrome")
+                || (a == "microsoft" && b == "edge")
+            {
                 return true;
             }
         }
@@ -278,14 +300,29 @@ impl SecretGuard {
     }
 }
 
+fn canonical_for_compare(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let s = path.to_string_lossy();
+        let stripped = s.strip_prefix(r"\\?\").unwrap_or(&s);
+        PathBuf::from(stripped.to_ascii_lowercase())
+    }
+    #[cfg(not(windows))]
+    {
+        path.to_path_buf()
+    }
+}
+
 fn push_root(roots: &mut Vec<PathBuf>, path: PathBuf) {
     if let Ok(canon) = std::fs::canonicalize(&path) {
-        if !roots.contains(&canon) {
-            roots.push(canon);
+        let norm_canon = canonical_for_compare(&canon);
+        if !roots.contains(&norm_canon) {
+            roots.push(norm_canon);
         }
     }
-    if !roots.contains(&path) {
-        roots.push(path);
+    let norm_path = canonical_for_compare(&path);
+    if !roots.contains(&norm_path) {
+        roots.push(norm_path);
     }
 }
 
@@ -420,7 +457,7 @@ mod tests {
 
     #[test]
     fn blocks_sensitive_paths_and_allows_env_templates() {
-        let data_dir = PathBuf::from("/tmp/pc_test_data_dir");
+        let data_dir = std::env::temp_dir().join("pc_test_data_dir");
         let guard = SecretGuard::new(Some(data_dir.clone()));
 
         assert!(guard.is_denied(Path::new(".env")));
@@ -484,5 +521,49 @@ mod tests {
         let (out, count) = guard.redact_text(pem);
         assert_eq!(out, "[REDACTED:PRIVATE_KEY]");
         assert_eq!(count, 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_blocks_appdata_browsers_case_insensitive_verbatim_and_root_only() {
+        let guard = SecretGuard::new(Some(PathBuf::from(r"\\?\c:\appdata\pc")));
+
+        // Case-insensitivity + \\?\ prefix normalization
+        assert!(guard.is_denied(Path::new(r"C:\APPDATA\PC\state.json")));
+        assert!(guard.is_denied(Path::new(r"\\?\C:\AppData\pc\db.sqlite")));
+
+        let guard_upper = SecretGuard::new(Some(PathBuf::from(r"C:\Users\Alice\AppData\Local\pc")));
+        assert!(guard_upper.is_denied(Path::new(r"\\?\c:\users\alice\appdata\local\pc\cache.bin")));
+
+        // Default Windows env roots when present in environment
+        let default_guard = SecretGuard::default();
+        for var in ["APPDATA", "LOCALAPPDATA"] {
+            if let Some(val) = std::env::var_os(var).filter(|v| !v.is_empty()) {
+                assert!(
+                    default_guard.is_denied(&PathBuf::from(val).join("pc").join("config.toml")),
+                    "{var}\\pc should be denied"
+                );
+            }
+        }
+        if let Some(up) = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
+            assert!(
+                default_guard.is_denied(&PathBuf::from(up).join(".config").join("pc").join("k.json")),
+                "USERPROFILE\\.config\\pc should be denied"
+            );
+        }
+
+        // Windows browser paths
+        assert!(guard.is_denied(Path::new(
+            r"AppData\Local\Google\Chrome\User Data\Default\Cookies"
+        )));
+        assert!(guard.is_denied(Path::new(
+            r"AppData\Local\Microsoft\Edge\User Data\Default\Login Data"
+        )));
+
+        // Root-only paths (has_root() == true, is_absolute() == false on Windows)
+        let etc_guard = SecretGuard::new(Some(PathBuf::from("/etc")));
+        assert!(etc_guard.is_denied(Path::new("/etc/passwd")));
+        let win_root_guard = SecretGuard::new(Some(PathBuf::from(r"\Windows\System32")));
+        assert!(win_root_guard.is_denied(Path::new(r"\Windows\System32\config\SAM")));
     }
 }

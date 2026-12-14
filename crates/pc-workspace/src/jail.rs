@@ -325,6 +325,7 @@ impl WorkspaceJail {
                     .map_err(|e| map_io_error(e, &rel))?;
                 let std_meta = std_file.metadata().map_err(|e| map_io_error(e, &rel))?;
                 reject_hardlink(&std_meta, &rel)?;
+                reject_file_hardlink(&std_file, &rel)?;
             }
             Ok(mount.root_path.join(&rel))
         } else {
@@ -361,6 +362,7 @@ impl WorkspaceJail {
                         .map_err(|e| map_io_error(e, &rel))?;
                     let std_meta = std_file.metadata().map_err(|e| map_io_error(e, &rel))?;
                     reject_hardlink(&std_meta, &rel)?;
+                    reject_file_hardlink(&std_file, &rel)?;
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -390,6 +392,8 @@ impl WorkspaceJail {
                             "path component contains forbidden NUL byte".into(),
                         ));
                     }
+                    #[cfg(windows)]
+                    validate_windows_component(seg)?;
                     clean.push(seg);
                 }
                 Component::CurDir => {}
@@ -484,6 +488,7 @@ impl WorkspaceJail {
             )));
         }
         reject_hardlink(&meta, &rel)?;
+        reject_file_hardlink(&std_file, &rel)?;
 
         // Re-verify leaf is not a symlink after open to narrow any TOCTOU window.
         let sym_meta = mount
@@ -624,6 +629,7 @@ impl WorkspaceJail {
                     .map_err(|e| map_io_error(e, &rel))?;
                 let std_meta = existing.metadata().map_err(|e| map_io_error(e, &rel))?;
                 reject_hardlink(&std_meta, &rel)?;
+                reject_file_hardlink(&existing, &rel)?;
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(map_io_error(e, &rel)),
@@ -704,6 +710,7 @@ impl WorkspaceJail {
             )));
         }
         reject_hardlink(&meta, &from_rel)?;
+        reject_file_hardlink(&existing, &from_rel)?;
         drop(existing);
 
         if let Some(parent) = to_rel.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -768,6 +775,7 @@ impl WorkspaceJail {
             )));
         }
         reject_hardlink(&meta, &rel)?;
+        reject_file_hardlink(&existing, &rel)?;
         drop(existing);
 
         mount
@@ -916,6 +924,70 @@ fn reject_safe_hardlink(meta: &SafeMetadata, display_path: &Path) -> Result<(), 
             "hardlinks (nlink={}) are forbidden: {}",
             meta.nlink(),
             WorkspaceJail::format_rel_path(display_path)
+        )));
+    }
+    Ok(())
+}
+
+/// Rejects regular files with hardlink count `nlink > 1` using an open [`std::fs::File`] handle.
+pub fn reject_file_hardlink(file: &std::fs::File, display_path: &Path) -> Result<(), PcError> {
+    let nlink = crate::simd_metal::file_nlink(file).map_err(|e| map_io_error(e, display_path))?;
+    if nlink > 1 {
+        return Err(PcError::Forbidden(format!(
+            "hardlinks (nlink={nlink}) are forbidden: {}",
+            WorkspaceJail::format_rel_path(display_path)
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn is_dos_reserved_name(segment: &str) -> bool {
+    let stem = segment.split('.').next().unwrap_or(segment);
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+#[cfg(windows)]
+fn validate_windows_component(seg: &std::ffi::OsStr) -> Result<(), PcError> {
+    let s = seg.to_string_lossy();
+    if s.contains(':') {
+        return Err(PcError::Forbidden(
+            "path component contains forbidden ':' (ADS)".into(),
+        ));
+    }
+    if s.ends_with('.') || s.ends_with(' ') {
+        return Err(PcError::Forbidden(
+            "path component must not end with trailing dot or space".into(),
+        ));
+    }
+    if is_dos_reserved_name(&s) {
+        return Err(PcError::Forbidden(format!(
+            "DOS reserved device name is forbidden: {s}"
         )));
     }
     Ok(())
@@ -1088,12 +1160,102 @@ mod tests {
         let files = walk_workspace_files(tmp.path(), None);
         assert_eq!(files.len(), 2);
         assert!(files[0].mtime_nanos >= files[1].mtime_nanos);
-        if files[0].mtime_nanos > files[1].mtime_nanos {
-            assert_eq!(files[0].rel_display, "a_new.txt");
-            assert_eq!(files[1].rel_display, "z_old.txt");
-        } else {
-            assert_eq!(files[0].rel_display, "a_new.txt");
-            assert_eq!(files[1].rel_display, "z_old.txt");
+        assert_eq!(files[0].rel_display, "a_new.txt");
+        assert_eq!(files[1].rel_display, "z_old.txt");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_rejects_ads_trailing_dot_space_and_dos_reserved_names() {
+        for bad in [
+            "foo::$DATA",
+            "sub/secret.txt:stream",
+            ".env.",
+            "foo ",
+            "sub /file.txt",
+            "CON",
+            "NUL.txt",
+            "aux.rs",
+            "PRN",
+            "COM1",
+            "com9.log",
+            "LPT1",
+            "lpt5.txt",
+        ] {
+            assert!(
+                matches!(WorkspaceJail::validate_rel_path(bad), Err(PcError::Forbidden(_))),
+                "expected Forbidden for '{bad}'"
+            );
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_rejects_ntfs_junction_and_hardlink_escape() {
+        let tmp = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        std::fs::write(outside.path().join("secret.txt"), b"outside").unwrap();
+
+        let junction_path = tmp.path().join("junc");
+        let status = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &junction_path.to_string_lossy(),
+                &outside.path().to_string_lossy(),
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success(), "mklink /J failed");
+
+        let real_file = tmp.path().join("real.txt");
+        std::fs::write(&real_file, b"secret").unwrap();
+        let hard_file = tmp.path().join("hard.txt");
+        std::fs::hard_link(&real_file, &hard_file).unwrap();
+
+        let jail = make_jail(tmp.path(), MountMode::ReadWrite);
+
+        assert!(matches!(
+            jail.open_read(None, "junc/secret.txt"),
+            Err(PcError::Forbidden(_))
+        ));
+        assert!(matches!(
+            jail.resolve_read("main", "junc/secret.txt"),
+            Err(PcError::Forbidden(_))
+        ));
+        assert!(matches!(
+            jail.verify_dir_path(None, "junc"),
+            Err(PcError::Forbidden(_))
+        ));
+
+        assert!(matches!(
+            jail.open_read(None, "hard.txt"),
+            Err(PcError::Forbidden(_))
+        ));
+        assert!(matches!(
+            jail.open_read(None, "real.txt"),
+            Err(PcError::Forbidden(_))
+        ));
+        assert!(matches!(
+            jail.resolve_read("main", "real.txt"),
+            Err(PcError::Forbidden(_))
+        ));
+        assert!(matches!(
+            jail.resolve_write("main", "real.txt"),
+            Err(PcError::Forbidden(_))
+        ));
+        assert!(matches!(
+            jail.write_atomic(None, "real.txt", b"overwrite"),
+            Err(PcError::Forbidden(_))
+        ));
+        assert!(matches!(
+            jail.rename_file(None, "real.txt", "moved.txt"),
+            Err(PcError::Forbidden(_))
+        ));
+        assert!(matches!(
+            jail.remove_file(None, "real.txt"),
+            Err(PcError::Forbidden(_))
+        ));
     }
 }

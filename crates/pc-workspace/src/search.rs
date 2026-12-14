@@ -657,10 +657,7 @@ fn is_candidate_entry(
         *files_skipped_secret = files_skipped_secret.saturating_add(1);
         return false;
     }
-    if entry.size > MAX_FILE_SIZE_BYTES {
-        return false;
-    }
-    true
+    entry.size <= MAX_FILE_SIZE_BYTES
 }
 
 fn matches_subpath(rel_path: &str, subpath_prefix: &str) -> bool {
