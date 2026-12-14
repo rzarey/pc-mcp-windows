@@ -20,6 +20,7 @@ path = "src/main.rs"
 workspace = true
 
 [dependencies]
+pc-metal = { workspace = true }
 pc-core = { workspace = true }
 pc-auth = { workspace = true }
 pc-workspace = { workspace = true }

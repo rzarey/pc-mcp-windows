@@ -1,6 +1,9 @@
 use std::collections::HashSet;
 use std::fmt::Write as _;
-use std::io::{self, Read, Write};
+#[cfg(unix)]
+use std::io::Read;
+use std::io::{self, Write};
+#[cfg(unix)]
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
@@ -357,18 +360,28 @@ impl RenderedFrame {
 }
 
 /// RAII terminal guard: enters alternate screen, hides cursor, enables SGR mouse clicks,
-/// switches TTY to non-canonical/no-echo mode via `stty` (zero `unsafe`), and restores on `Drop`.
+/// switches the console/TTY to raw mode, and restores original state on `Drop`.
 #[derive(Debug)]
 struct TerminalGuard {
+    #[cfg(unix)]
     saved_stty: Option<String>,
+    #[cfg(windows)]
+    _raw_guard: pc_metal::console::ConsoleRawGuard,
 }
 
 impl TerminalGuard {
     fn enter() -> io::Result<Self> {
-        let saved_stty = save_stty_state();
-        if saved_stty.is_some() {
-            let _ = apply_stty_args(&["-echo", "-icanon", "min", "0", "time", "1"]);
-        }
+        #[cfg(unix)]
+        let saved_stty = {
+            let saved = save_stty_state();
+            if saved.is_some() {
+                let _ = apply_stty_args(&["-echo", "-icanon", "min", "0", "time", "1"]);
+            }
+            saved
+        };
+
+        #[cfg(windows)]
+        let raw_guard = pc_metal::console::ConsoleRawGuard::enter()?;
 
         let mut out = io::stdout().lock();
         out.write_all(ALT_SCREEN_ENTER.as_bytes())?;
@@ -376,12 +389,18 @@ impl TerminalGuard {
         out.write_all(MOUSE_ENABLE.as_bytes())?;
         out.flush()?;
 
-        Ok(Self { saved_stty })
+        Ok(Self {
+            #[cfg(unix)]
+            saved_stty,
+            #[cfg(windows)]
+            _raw_guard: raw_guard,
+        })
     }
 }
 
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
+        #[cfg(unix)]
         if let Some(ref state) = self.saved_stty {
             let _ = apply_stty_args(&[state.as_str()]);
         }
@@ -393,6 +412,7 @@ impl Drop for TerminalGuard {
     }
 }
 
+#[cfg(unix)]
 fn save_stty_state() -> Option<String> {
     let output = Command::new("stty")
         .arg("-g")
@@ -407,6 +427,7 @@ fn save_stty_state() -> Option<String> {
     if state.is_empty() { None } else { Some(state) }
 }
 
+#[cfg(unix)]
 fn apply_stty_args(args: &[&str]) -> bool {
     Command::new("stty")
         .args(args)
@@ -418,7 +439,8 @@ fn apply_stty_args(args: &[&str]) -> bool {
         .unwrap_or(false)
 }
 
-/// Queries the live terminal dimensions `(rows, cols)` via `stty size` (zero `unsafe`).
+/// Queries the live terminal dimensions `(rows, cols)`.
+#[cfg(unix)]
 fn query_terminal_size() -> (usize, usize) {
     if let Ok(output) = Command::new("stty")
         .arg("size")
@@ -437,6 +459,17 @@ fn query_terminal_size() -> (usize, usize) {
                     return (r, c);
                 }
             }
+        }
+    }
+    (32, 110)
+}
+
+/// Queries the live terminal dimensions `(rows, cols)` via Win32 Console API.
+#[cfg(windows)]
+fn query_terminal_size() -> (usize, usize) {
+    if let Some((cols, rows)) = pc_metal::console::query_terminal_size() {
+        if rows >= 10 && cols >= 40 {
+            return (rows, cols);
         }
     }
     (32, 110)
@@ -537,10 +570,16 @@ pub fn run_tui_embedded(
     let input_thread = std::thread::Builder::new()
         .name("pc-tui-input".to_string())
         .spawn(move || {
-            let mut stdin = io::stdin().lock();
             let mut buf = [0u8; 64];
+            #[cfg(unix)]
+            let mut stdin = io::stdin().lock();
             while !reader_stop.load(Ordering::Relaxed) {
-                match stdin.read(&mut buf) {
+                #[cfg(unix)]
+                let read_res = stdin.read(&mut buf);
+                #[cfg(windows)]
+                let read_res = pc_metal::console::read_console_input_timeout(&mut buf, 100);
+
+                match read_res {
                     Ok(0) => continue,
                     Ok(n) => {
                         if raw_tx.send(buf[..n].to_vec()).is_err() {
@@ -617,10 +656,8 @@ pub fn run_tui_embedded(
                                     view.command_mode = false;
                                 }
                             }
-                            0x20..=0x7e => {
-                                if view.command_input.len() < 64 {
-                                    view.command_input.push(b as char);
-                                }
+                            0x20..=0x7e if view.command_input.len() < 64 => {
+                                view.command_input.push(b as char);
                             }
                             _ => {}
                         }
@@ -929,22 +966,57 @@ pub fn render_dashboard(view: &DashboardView) -> String {
     render_dashboard_with_hitmap(view).content
 }
 
-/// Shortens a filesystem path by replacing `$HOME` with `~` (Codex header style).
+/// Shortens a filesystem path by replacing `$HOME` / `%USERPROFILE%` with `~`.
 fn shorten_home_path(path: &str) -> String {
-    if let Ok(home) = std::env::var("HOME") {
-        let home_clean = home.trim_end_matches('/');
-        if !home_clean.is_empty() {
-            if path == home_clean {
-                return "~".to_string();
-            }
-            if let Some(rest) = path.strip_prefix(home_clean) {
-                if rest.starts_with('/') {
-                    return format!("~{rest}");
-                }
+    let home = std::env::var("HOME")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| std::env::var("USERPROFILE").ok().filter(|s| !s.is_empty()));
+    shorten_home_path_with(path, home.as_deref())
+}
+
+fn shorten_home_path_with(path: &str, home: Option<&str>) -> String {
+    let path_clean = path.strip_prefix(r"\\?\").unwrap_or(path);
+    let Some(home_raw) = home else {
+        return path_clean.to_string();
+    };
+    let home_clean = home_raw
+        .strip_prefix(r"\\?\")
+        .unwrap_or(home_raw)
+        .trim_end_matches(['/', '\\']);
+    if home_clean.is_empty() {
+        return path_clean.to_string();
+    }
+
+    #[cfg(windows)]
+    {
+        if path_clean.eq_ignore_ascii_case(home_clean) {
+            return "~".to_string();
+        }
+        if path_clean
+            .get(..home_clean.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(home_clean))
+        {
+            let rest = &path_clean[home_clean.len()..];
+            if rest.starts_with('\\') || rest.starts_with('/') {
+                return format!("~{rest}");
             }
         }
     }
-    path.to_string()
+
+    #[cfg(not(windows))]
+    {
+        if path_clean == home_clean {
+            return "~".to_string();
+        }
+        if let Some(rest) = path_clean.strip_prefix(home_clean) {
+            if rest.starts_with('/') {
+                return format!("~{rest}");
+            }
+        }
+    }
+
+    path_clean.to_string()
 }
 
 /// Renders the full Codex-style minimal ANSI dashboard AND returns a 1-based terminal row hitmap
@@ -1533,5 +1605,30 @@ mod tests {
         let with_info = render_dashboard(&view);
         assert!(with_info.contains("http://127.0.0.1:8787/mcp"));
         assert!(with_info.contains("ACTIVE"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn shortens_windows_userprofile_verbatim_and_case_insensitive_paths() {
+        assert_eq!(
+            shorten_home_path_with(r"C:\Users\Alice\work", Some(r"C:\Users\Alice")),
+            r"~\work"
+        );
+        assert_eq!(
+            shorten_home_path_with(r"\\?\C:\Users\Alice\work", Some(r"C:\Users\Alice")),
+            r"~\work"
+        );
+        assert_eq!(
+            shorten_home_path_with(r"c:\users\alice\work", Some(r"C:\Users\Alice\")),
+            r"~\work"
+        );
+        assert_eq!(
+            shorten_home_path_with(r"C:\Users\Alice", Some(r"C:\Users\Alice")),
+            "~"
+        );
+        assert_eq!(
+            shorten_home_path_with(r"C:\Users\Alice2\work", Some(r"C:\Users\Alice")),
+            r"C:\Users\Alice2\work"
+        );
     }
 }

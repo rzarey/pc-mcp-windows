@@ -97,6 +97,7 @@ dependencies = [
  "pc-mcp-computer",
  "pc-mcp-core",
  "pc-mcp-exec",
+ "pc-mcp-metal",
  "pc-mcp-server",
  "pc-mcp-workspace",
  "serde",
