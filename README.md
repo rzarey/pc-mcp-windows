@@ -110,7 +110,7 @@ Workspace Cargo (`edition = "2024"`, `rust-version = "1.85"`) dibagi menjadi **8
 | [`crates/pc-mcp`](crates/pc-mcp) | `pc-mcp-server` | `#![forbid(unsafe_code)]` | Router JSON-RPC MCP (`2026-07-28` & `2025-11-25`), transport `stdio` & Streamable HTTP (`/mcp`, `/mcp/ro`, `/healthz`, `/oauth/*`), serta skema 16 core tools adaptif OS. |
 | [`crates/pc-cli`](crates/pc-cli) | `pc-mcp` (`pc.exe`) | `#![forbid(unsafe_code)]` | Biner utama `pc` / `pc.exe`: parser CLI, daemon `up`, admin IPC (`127.0.0.1:43872`), TUI ANSI interaktif, kontroler Tailscale Funnel, `doctor`, dan generator unit `systemd` (Linux). |
 | [`tests/`](tests) | `pc-integration-tests` | `#![forbid(unsafe_code)]` | Uji integrasi keamanan: `security_jail` (NTFS junction, hardlink, ADS, trailing dot), `oauth_security`, `computer_guard`, `mcp_gemini_compat`, dan `bench_tools`. |
-| [`scripts/`](scripts) | — | — | Otomasi Windows & Linux: [`setup-windows-env.ps1`](scripts/setup-windows-env.ps1), [`install.ps1`](scripts/install.ps1), [`package-windows.ps1`](scripts/package-windows.ps1), [`orchestrate-wave.ps1`](scripts/orchestrate-wave.ps1), dan [`install.sh`](scripts/install.sh). |
+| [`scripts/`](scripts) | — | — | Otomasi Windows & Linux: [`setup-windows-env.ps1`](scripts/setup-windows-env.ps1), [`install.ps1`](scripts/install.ps1), [`package-windows.ps1`](scripts/package-windows.ps1), dan [`install.sh`](scripts/install.sh). |
 
 ---
 

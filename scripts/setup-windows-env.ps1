@@ -1,12 +1,11 @@
 <#
 .SYNOPSIS
-    Audits and prepares the Windows 11 host (Opsi A: x86_64-pc-windows-msvc) and Antigravity IDE
-    skills required to build, test, and port pc-mcp natively on Windows.
+    Checks and installs the Windows 11 toolchain (x86_64-pc-windows-msvc) required to build
+    and run pc-mcp natively on Windows.
 .DESCRIPTION
     Compatible with Windows PowerShell 5.1.
     Checks Rust >= 1.85 (MSVC), Visual Studio 2022 C++ Build Tools (vswhere / link.exe),
-    Git, winget, Orca CLI, real Python vs WindowsApps stub, Tailscale, and rust-anything
-    skill + CLI integration for Antigravity IDE.
+    Git, winget, real Python (excluding WindowsApps stub), and optional Tailscale.
 #>
 [CmdletBinding()]
 param(
@@ -139,7 +138,7 @@ function Get-RustInfo {
 
 Refresh-ProcessPath
 
-Write-Output "=== Host & Orchestration Audit (pc-mcp Windows Native Port - Opsi A MSVC) ==="
+Write-Output "=== Windows Build Environment Check (pc-mcp MSVC) ==="
 $osVer = [System.Environment]::OSVersion.VersionString
 $arch = $env:PROCESSOR_ARCHITECTURE
 Write-CheckLine 'INFO' 'OS / Arch' "$osVer ($arch, CPUs=$env:NUMBER_OF_PROCESSORS)"
@@ -157,17 +156,6 @@ if ($null -ne $wingetCmd) {
     Write-CheckLine 'PASS' 'winget' $wingetCmd.Source
 } else {
     Write-CheckLine 'MISS' 'winget' 'winget.exe not found'
-}
-
-$orcaExe = if (-not [string]::IsNullOrWhiteSpace($env:ORCA_CLI_COMMAND)) {
-    $env:ORCA_CLI_COMMAND
-} else {
-    'C:\Users\CT ARSA\AppData\Local\Programs\orca\resources\bin\orca.exe'
-}
-if (Test-Path -LiteralPath $orcaExe) {
-    Write-CheckLine 'PASS' 'Orca CLI' $orcaExe
-} else {
-    Write-CheckLine 'MISS' 'Orca CLI' "Not found at $orcaExe"
 }
 
 $rustInfo = Get-RustInfo
@@ -205,21 +193,6 @@ if ($null -ne $tailscaleCmd) {
     Write-CheckLine 'PASS' 'Tailscale (optional)' $tailscaleStd
 } else {
     Write-CheckLine 'OPT' 'Tailscale (optional)' 'Not installed (optional for HTTPS Funnel; install with -WithTailscale)'
-}
-
-$skillAgents = Join-Path $env:USERPROFILE '.agents\skills\rust-anything\SKILL.md'
-$skillGemini = Join-Path $env:USERPROFILE '.gemini\config\skills\rust-anything\SKILL.md'
-if ((Test-Path -LiteralPath $skillAgents) -and (Test-Path -LiteralPath $skillGemini)) {
-    Write-CheckLine 'PASS' 'Skill: rust-anything' 'Installed in .agents\skills & .gemini\config\skills'
-} else {
-    Write-CheckLine 'MISS' 'Skill: rust-anything' "Missing at $skillAgents or $skillGemini"
-}
-
-$rustAnythingCli = Get-Command rust-anything -ErrorAction SilentlyContinue
-if ($null -ne $rustAnythingCli) {
-    Write-CheckLine 'PASS' 'CLI: rust-anything' $rustAnythingCli.Source
-} else {
-    Write-CheckLine 'OPT' 'CLI: rust-anything' 'Not on PATH (skill markdown works standalone; CLI optional via npm/scoop)'
 }
 
 if ($CheckOnly) {
@@ -299,5 +272,5 @@ if (-not ($finalRust.RustcFound -and $finalRust.VersionOk -and $finalMsvc.Instal
     exit 1
 }
 
-Write-Output "Setup complete! Ready for Fase 0 branch setup and Wave 1."
+Write-Output "Setup complete! Ready to build pc-mcp."
 exit 0
