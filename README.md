@@ -129,36 +129,55 @@ Workspace Cargo (`edition = "2024"`, `rust-version = "1.85"`) dibagi menjadi **8
 
 ---
 
-## Cara Build & Instalasi (Windows 11)
+## Cara Instalasi & Build
 
-### Prasyarat
-- **Rust `>= 1.85`** (`x86_64-pc-windows-msvc`) + **Visual Studio 2022 Build Tools** (*Desktop development with C++* / `link.exe`).
-- Cek kesiapan lingkungan dengan:
-  ```powershell
-  powershell -NoProfile -ExecutionPolicy Bypass -File scripts\setup-windows-env.ps1 -CheckOnly
-  ```
+### 1. Instalasi di Windows 11 (Dari Source / Repo)
 
-### Opsi A — Pack Menjadi Aplikasi Portabel Standalone (`dist\pc-windows-x64`)
-Cocok jika ingin menyalin folder aplikasi ke PC Windows lain tanpa perlu Rust atau VC++ Redistributable:
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package-windows.ps1
-```
-Hasil di folder `dist/` *(di-ignore oleh Git)*:
-- `dist\pc-windows-x64\pc.exe` (static CRT `+crt-static`, hanya bergantung pada DLL sistem Windows)
-- `dist\pc-windows-x64\config.example.toml` (salin menjadi `config.toml` di sebelah `.exe` untuk mode portabel penuh)
-- `dist\pc-windows-x64\Run-PC.bat` (otomatis memakai `config.toml` lokal jika ada, atau `%APPDATA%\pc\config.toml`)
-- `dist\pc-windows-x64.zip`
+1. **Clone repositori:**
+   ```powershell
+   git clone https://github.com/<username-anda>/pc-mcp.git
+   cd pc-mcp
+   ```
+2. **Pasang prasyarat (Rust `>= 1.85` `x86_64-pc-windows-msvc` + Visual Studio 2022 Build Tools C++):**
+   - Jalankan pengecekan / instalasi otomatis:
+     ```powershell
+     powershell -NoProfile -ExecutionPolicy Bypass -File scripts\setup-windows-env.ps1 -CheckOnly
+     ```
+     *(Hilangkan `-CheckOnly` jika ingin skrip memasang Rust/Build Tools secara otomatis via `winget`.)*
+3. **Instal `pc.exe` ke sistem & daftarkan ke Antigravity IDE:**
+   ```powershell
+   powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install.ps1 -ConfigureAntigravity
+   ```
+   Yang dilakukan installer:
+   - Membangun rilis `pc.exe` (`cargo build --release -p pc-mcp --bin pc`).
+   - Menyalin ke `%LOCALAPPDATA%\pc\bin\pc.exe` dan menambahkannya ke User `PATH`.
+   - Membuat konfigurasi awal `%APPDATA%\pc\config.toml`.
+   - Membuat backup lalu mendaftarkan server `"pc-mcp"` ke `%USERPROFILE%\.gemini\config\mcp_config.json`.
+   - *Opsi berguna:* tambahkan `-SkipBuild` jika biner sudah di-build, `-AntigravityTransport http` untuk mode HTTP, atau `-Uninstall` untuk menghapus instalasi.
+4. **(Opsional, untuk Google Gemini Apps / akses web jarak jauh) Pasang Tailscale Windows:**
+   ```powershell
+   winget install -e --id Tailscale.Tailscale --accept-package-agreements --accept-source-agreements
+   ```
 
-### Opsi B — Build & Instal untuk Antigravity IDE Windows
-Membangun rilis `pc.exe`, menyalin ke `%LOCALAPPDATA%\pc\bin\pc.exe`, menambahkan User `PATH`, membuat `%APPDATA%\pc\config.toml`, dan mendaftarkan `"pc-mcp"` ke `%USERPROFILE%\.gemini\config\mcp_config.json` (dengan backup otomatis):
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install.ps1 -ConfigureAntigravity
-```
-*(Gunakan `-SkipBuild` jika `target\release\pc.exe` sudah ada, atau `-AntigravityTransport http` untuk mode daemon HTTP).*
+### 2. Instalasi Mode Portabel (Tanpa Install Rust / VC++ Redistributable)
 
-### Opsi C — Build Manual Cargo
+1. **Di mesin build:** jalankan packager untuk membuat paket standalone (`+crt-static`):
+   ```powershell
+   powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package-windows.ps1
+   ```
+2. **Di PC Windows 10/11 mana pun:** salin folder `dist\pc-windows-x64\` (atau ekstrak `dist\pc-windows-x64.zip`), opsional salin `config.example.toml` menjadi `config.toml` di sebelah `pc.exe`, lalu jalankan **`Run-PC.bat`**.
+
+### 3. Build Manual Cargo
+
 ```powershell
 cargo build --release -p pc-mcp --bin pc
+```
+
+### 4. Instalasi di Linux
+
+```bash
+bash scripts/install.sh
+pc install-service   # Opsional: pasang systemd user service
 ```
 
 ---
