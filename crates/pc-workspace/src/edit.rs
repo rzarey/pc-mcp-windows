@@ -1018,9 +1018,11 @@ mod tests {
     fn batch_replace_supports_regex_and_max_files_cap() {
         let (dir, jail, checkpoints, secrets) = setup();
         let root = dir.path().join("repo");
-        fs::write(root.join("f1.txt"), "item_1 item_2\n").unwrap();
-        fs::write(root.join("f2.txt"), "item_3\n").unwrap();
         fs::write(root.join("f3.txt"), "item_4\n").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        fs::write(root.join("f2.txt"), "item_3\n").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        fs::write(root.join("f1.txt"), "item_1 item_2\n").unwrap();
 
         let resp = run_batch_replace(
             &jail,
