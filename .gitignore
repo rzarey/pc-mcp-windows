@@ -16,8 +16,9 @@ pc-data/
 .env.*
 config.toml
 
-# Release archives
+# Release archives & portable packages
 pc-*.tar.gz
+dist/
 
 # OS & editor temporary files
 .DS_Store
