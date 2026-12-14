@@ -205,14 +205,13 @@ impl SchemaCache {
         }
 
         let specs = build_tool_specs(enable_desktop, enable_all_tools);
-        let bytes = serialize_tools_list(
+        serialize_tools_list(
             &specs,
             profile,
             scope,
             enable_desktop,
             enable_all_tools,
-        );
-        bytes
+        )
     }
 }
 

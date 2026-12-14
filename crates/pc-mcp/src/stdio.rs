@@ -15,11 +15,10 @@ impl McpServer {
     pub fn run_stdio(&self) -> Result<(), PcError> {
         let stdin = std::io::stdin();
         let mut stdout = std::io::stdout();
-        let mut lines = stdin.lock().lines();
 
         pc_core::pc_debug!("pc-mcp stdio transport started");
 
-        while let Some(line_res) = lines.next() {
+        for line_res in stdin.lock().lines() {
             let line = line_res?;
             let trimmed = line.trim();
             if trimmed.is_empty() {

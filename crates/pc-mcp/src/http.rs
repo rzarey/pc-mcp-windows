@@ -658,16 +658,19 @@ mod tests {
         std::fs::create_dir_all(&ws_dir).expect("create repo");
         std::fs::write(ws_dir.join("hello.txt"), "hello world\n").expect("write fixture");
 
-        let mut cfg = PcConfig::default();
-        cfg.profile = SecurityProfile::Elevated;
-        cfg.computer_scope = ComputerScope::Act;
-        cfg.data_dir = dir.path().join("data");
-        std::fs::create_dir_all(&cfg.data_dir).expect("create data dir");
-        cfg.workspaces = vec![WorkspaceMount {
-            alias: "repo".to_owned(),
-            path: ws_dir,
-            mode: MountMode::ReadWrite,
-        }];
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).expect("create data dir");
+        let cfg = PcConfig {
+            profile: SecurityProfile::Elevated,
+            computer_scope: ComputerScope::Act,
+            data_dir,
+            workspaces: vec![WorkspaceMount {
+                alias: "repo".to_owned(),
+                path: ws_dir,
+                mode: MountMode::ReadWrite,
+            }],
+            ..Default::default()
+        };
 
         let store = Arc::new(StateStore::open_in_memory().expect("in-memory store"));
         let audit = Arc::new(AuditLogger::noop());
