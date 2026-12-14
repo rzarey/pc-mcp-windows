@@ -16,19 +16,28 @@ use pc_core::{CallerIdentity, PcError, PcState};
 use std::sync::Mutex;
 use serde::{Deserialize, Serialize};
 
-use crate::a11y::{A11yBackend, DEFAULT_MAX_ELEMENTS, LinuxA11yBackend, UiTree};
+use crate::a11y::{A11yBackend, DEFAULT_MAX_ELEMENTS, UiTree};
+#[cfg(not(windows))]
+use crate::a11y::LinuxA11yBackend;
 use crate::capture::{
     CaptureBackend, CaptureOutput, CaptureRequest, DEFAULT_MAX_HEIGHT, DEFAULT_MAX_IMAGE_BYTES,
-    DEFAULT_MAX_WIDTH, ImageFormat, LinuxCaptureBackend, OcrBackend, TesseractOcrBackend,
+    DEFAULT_MAX_WIDTH, ImageFormat, OcrBackend,
 };
+#[cfg(not(windows))]
+use crate::capture::{LinuxCaptureBackend, TesseractOcrBackend};
+#[cfg(windows)]
+use crate::capture::{OcrResult, RawCapture};
 use crate::detect::{
     DEFAULT_OBS_TTL, DisplayInfo, NormalizedPoint, ObservationStore, PhysicalPoint, detect_display,
 };
+#[cfg(windows)]
+use crate::detect::{CoordinateMapper, DisplaySession};
 use crate::guard::{ComputerGuard, WindowMeta};
 use crate::input::{
-    ClickKind, InputBackend, LinuxInputBackend, MouseButton, ScrollDirection, WindowAction,
-    validate_input_text,
+    ClickKind, InputBackend, MouseButton, ScrollDirection, WindowAction, validate_input_text,
 };
+#[cfg(not(windows))]
+use crate::input::LinuxInputBackend;
 
 /// Maximum delay allowed in `desktop_wait_and_verify` (10 seconds).
 pub const MAX_WAIT_MS: u64 = 10_000;
@@ -244,8 +253,93 @@ impl fmt::Debug for ComputerEngine {
     }
 }
 
+#[cfg(windows)]
+#[derive(Debug, Default)]
+struct WindowsComputerUseUnavailable;
+
+#[cfg(windows)]
+fn windows_computer_use_error() -> PcError {
+    // PcError has no Unsupported variant.
+    PcError::Forbidden(
+        "Computer Use on Windows is not active in v1. Planned for v2 (Win32 UIA, BitBlt, SendInput)."
+            .to_string(),
+    )
+}
+
+#[cfg(windows)]
+impl A11yBackend for WindowsComputerUseUnavailable {
+    fn list_windows(&self, _session: DisplaySession) -> Result<Vec<WindowMeta>, PcError> {
+        Err(windows_computer_use_error())
+    }
+
+    fn capture_tree(
+        &self,
+        _session: DisplaySession,
+        _window_id: Option<&str>,
+        _mapper: &CoordinateMapper,
+        _max_elements: usize,
+    ) -> Result<UiTree, PcError> {
+        Err(windows_computer_use_error())
+    }
+}
+
+#[cfg(windows)]
+impl CaptureBackend for WindowsComputerUseUnavailable {
+    fn capture(&self, _display: &DisplayInfo, _req: &CaptureRequest) -> Result<RawCapture, PcError> {
+        Err(windows_computer_use_error())
+    }
+}
+
+#[cfg(windows)]
+impl OcrBackend for WindowsComputerUseUnavailable {
+    fn recognize(
+        &self,
+        _image_bytes: &[u8],
+        _display: &DisplayInfo,
+    ) -> Result<OcrResult, PcError> {
+        Err(windows_computer_use_error())
+    }
+}
+
+#[cfg(windows)]
+impl InputBackend for WindowsComputerUseUnavailable {
+    fn click(
+        &self,
+        _session: DisplaySession,
+        _point: PhysicalPoint,
+        _button: MouseButton,
+        _kind: ClickKind,
+    ) -> Result<String, PcError> {
+        Err(windows_computer_use_error())
+    }
+
+    fn type_text(&self, _session: DisplaySession, _text: &str, _press_enter: bool) -> Result<String, PcError> {
+        Err(windows_computer_use_error())
+    }
+
+    fn scroll(
+        &self,
+        _session: DisplaySession,
+        _point: PhysicalPoint,
+        _direction: ScrollDirection,
+        _amount: u32,
+    ) -> Result<String, PcError> {
+        Err(windows_computer_use_error())
+    }
+
+    fn manage_window(
+        &self,
+        _session: DisplaySession,
+        _window_id: &str,
+        _action: WindowAction,
+    ) -> Result<String, PcError> {
+        Err(windows_computer_use_error())
+    }
+}
+
 impl ComputerEngine {
     /// Creates a new `ComputerEngine` with default Linux runtime adapters.
+    #[cfg(not(windows))]
     #[must_use]
     pub fn new(state: Arc<PcState>) -> Self {
         Self {
@@ -258,6 +352,26 @@ impl ComputerEngine {
             input: Arc::new(LinuxInputBackend::new()),
             display_override: None,
         }
+    }
+
+    /// Live Computer Use is refused on Windows in v1.
+    ///
+    /// `--enable-desktop` fails here. With the flag off, the engine still builds so the
+    /// MCP server can start, and any live desktop call returns the same error.
+    #[cfg(windows)]
+    pub fn new(state: Arc<PcState>) -> Result<Self, PcError> {
+        if state.current_config().enable_desktop {
+            return Err(windows_computer_use_error());
+        }
+        Ok(Self::with_backends(
+            state,
+            DEFAULT_OBS_TTL,
+            Arc::new(WindowsComputerUseUnavailable),
+            Arc::new(WindowsComputerUseUnavailable),
+            Arc::new(WindowsComputerUseUnavailable),
+            Arc::new(WindowsComputerUseUnavailable),
+            None,
+        ))
     }
 
     /// Creates a `ComputerEngine` with custom backends and optional display override (for testing).
@@ -1298,5 +1412,31 @@ mod tests {
         assert_eq!(joined, "Hello World");
         assert_eq!(blocks.len(), 2);
         assert_eq!(blocks[0].text, "Hello");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_live_computer_use_is_unavailable_in_v1() {
+        let enabled = test_state(ComputerScope::Act, vec![]);
+        let mut cfg = enabled.current_config().as_ref().clone();
+        cfg.enable_desktop = true;
+        enabled.reload_config(cfg);
+        let err = ComputerEngine::new(Arc::clone(&enabled)).expect_err("enable_desktop");
+        match err {
+            PcError::Forbidden(msg) => {
+                assert!(msg.contains("Computer Use on Windows is not active in v1"));
+                assert!(msg.contains("Win32 UIA"));
+                assert!(msg.contains("BitBlt"));
+                assert!(msg.contains("SendInput"));
+            }
+            other => panic!("expected Forbidden, got {other}"),
+        }
+
+        let engine = ComputerEngine::new(test_state(ComputerScope::Act, vec![]))
+            .expect("desktop disabled");
+        let live = engine
+            .desktop_list_windows(&test_caller(ComputerScope::Act, false))
+            .expect_err("live backend");
+        assert!(matches!(live, PcError::Forbidden(ref msg) if msg.contains("Win32 UIA")));
     }
 }

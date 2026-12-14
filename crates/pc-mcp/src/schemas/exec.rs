@@ -3,7 +3,26 @@
 use pc_core::{ComputerScope, SecurityProfile};
 use serde_json::json;
 
-use super::{ToolAnnotations, ToolDescriptor, ToolPolicy, ToolSpec};
+use super::{ToolAnnotations, ToolDescriptor, ToolPolicy, ToolSpec, host_desc};
+
+macro_rules! shell_run_desc {
+    () => {{
+        #[cfg(windows)]
+        {
+            concat!(
+                "Run a PowerShell shell command inside a workspace on the user's local Windows PC",
+                " with optional working directory, timeout, and background execution."
+            )
+        }
+        #[cfg(not(windows))]
+        {
+            concat!(
+                "Run a bash shell command inside a workspace on the user's local Linux PC",
+                " with optional working directory, timeout, and background execution."
+            )
+        }
+    }};
+}
 
 /// Returns execution, Python, Git, and background job management tool specifications.
 #[must_use]
@@ -28,7 +47,7 @@ pub fn specs(enable_all_tools: bool) -> Vec<ToolSpec> {
             descriptor: ToolDescriptor {
                 name: "shell_run",
                 title: super::tool_title("shell_run"),
-                description: "Run a bash shell command inside a workspace on the user's local Linux PC with optional working directory, timeout, and background execution.",
+                description: shell_run_desc!(),
                 input_schema: json!({
                     "type": "object",
                     "properties": {
@@ -57,7 +76,10 @@ pub fn specs(enable_all_tools: bool) -> Vec<ToolSpec> {
             descriptor: ToolDescriptor {
                 name: "python_run",
                 title: super::tool_title("python_run"),
-                description: "Run a multi-line Python script via stdin on the user's local Linux PC, auto-detecting a workspace virtual environment.",
+                description: host_desc!(
+                    "Run a multi-line Python script via stdin on the user's ",
+                    ", auto-detecting a workspace virtual environment."
+                ),
                 input_schema: json!({
                     "type": "object",
                     "properties": {
@@ -85,7 +107,10 @@ pub fn specs(enable_all_tools: bool) -> Vec<ToolSpec> {
             descriptor: ToolDescriptor {
                 name: "git",
                 title: super::tool_title("git"),
-                description: "Run a git subcommand directly in a workspace on the user's local Linux PC with output compaction and secret redaction.",
+                description: host_desc!(
+                    "Run a git subcommand directly in a workspace on the user's ",
+                    " with output compaction and secret redaction."
+                ),
                 input_schema: json!({
                     "type": "object",
                     "properties": {
@@ -113,7 +138,10 @@ pub fn specs(enable_all_tools: bool) -> Vec<ToolSpec> {
             descriptor: ToolDescriptor {
                 name: "exec_manage",
                 title: super::tool_title("exec_manage"),
-                description: "List, poll incremental output from, or cancel tracked background jobs on the user's local Linux PC.",
+                description: host_desc!(
+                    "List, poll incremental output from, or cancel tracked background jobs on the user's ",
+                    "."
+                ),
                 input_schema: json!({
                     "type": "object",
                     "properties": {
@@ -149,7 +177,10 @@ pub fn specs(enable_all_tools: bool) -> Vec<ToolSpec> {
             descriptor: ToolDescriptor {
                 name: "exec_run",
                 title: super::tool_title("exec_run"),
-                description: "Run an allowlisted executable directly without a shell inside a workspace on the user's local Linux PC.",
+                description: host_desc!(
+                    "Run an allowlisted executable directly without a shell inside a workspace on the user's ",
+                    "."
+                ),
                 input_schema: json!({
                     "type": "object",
                     "properties": {

@@ -1,7 +1,7 @@
 use pc_core::{ComputerScope, SecurityProfile};
 use serde_json::json;
 
-use super::{ToolAnnotations, ToolDescriptor, ToolPolicy, ToolSpec};
+use super::{ToolAnnotations, ToolDescriptor, ToolPolicy, ToolSpec, host_desc};
 
 /// Returns the workspace file-mutation MCP tool specifications.
 ///
@@ -22,7 +22,10 @@ pub fn specs(enable_all_tools: bool) -> Vec<ToolSpec> {
             descriptor: ToolDescriptor {
                 name: "fs_edit",
                 title: super::tool_title("fs_edit"),
-                description: "Edit a text file in a writable workspace on the user's local Linux PC via exact old_string to new_string replacement.",
+                description: host_desc!(
+                    "Edit a text file in a writable workspace on the user's ",
+                    " via exact old_string to new_string replacement."
+                ),
                 input_schema: json!({
                     "type": "object",
                     "properties": {
@@ -71,7 +74,10 @@ pub fn specs(enable_all_tools: bool) -> Vec<ToolSpec> {
             descriptor: ToolDescriptor {
                 name: "fs_write",
                 title: super::tool_title("fs_write"),
-                description: "Create or overwrite a UTF-8 file in a writable workspace on the user's local Linux PC, optionally creating parent directories.",
+                description: host_desc!(
+                    "Create or overwrite a UTF-8 file in a writable workspace on the user's ",
+                    ", optionally creating parent directories."
+                ),
                 input_schema: json!({
                     "type": "object",
                     "properties": {
@@ -116,7 +122,10 @@ pub fn specs(enable_all_tools: bool) -> Vec<ToolSpec> {
             descriptor: ToolDescriptor {
                 name: "fs_replace_batch",
                 title: super::tool_title("fs_replace_batch"),
-                description: "Perform a literal or regex find-and-replace across multiple workspace files on the user's local Linux PC with optional dry-run preview.",
+                description: host_desc!(
+                    "Perform a literal or regex find-and-replace across multiple workspace files on the user's ",
+                    " with optional dry-run preview."
+                ),
                 input_schema: json!({
                     "type": "object",
                     "properties": {
@@ -180,7 +189,10 @@ pub fn specs(enable_all_tools: bool) -> Vec<ToolSpec> {
             descriptor: ToolDescriptor {
                 name: "fs_move",
                 title: super::tool_title("fs_move"),
-                description: "Move or rename a file inside a writable workspace on the user's local Linux PC.",
+                description: host_desc!(
+                    "Move or rename a file inside a writable workspace on the user's ",
+                    "."
+                ),
                 input_schema: json!({
                     "type": "object",
                     "properties": {
@@ -225,7 +237,7 @@ pub fn specs(enable_all_tools: bool) -> Vec<ToolSpec> {
             descriptor: ToolDescriptor {
                 name: "fs_delete",
                 title: super::tool_title("fs_delete"),
-                description: "Delete a regular file inside a writable workspace on the user's local Linux PC.",
+                description: host_desc!("Delete a regular file inside a writable workspace on the user's ", "."),
                 input_schema: json!({
                     "type": "object",
                     "properties": {
@@ -268,7 +280,10 @@ pub fn specs(enable_all_tools: bool) -> Vec<ToolSpec> {
             descriptor: ToolDescriptor {
                 name: "fs_patch",
                 title: super::tool_title("fs_patch"),
-                description: "Atomically apply one or more search-or-line-range patch hunks to a workspace file on the user's local Linux PC with SHA-256 conflict checking.",
+                description: host_desc!(
+                    "Atomically apply one or more search-or-line-range patch hunks to a workspace file on the user's ",
+                    " with SHA-256 conflict checking."
+                ),
                 input_schema: json!({
                     "type": "object",
                     "properties": {

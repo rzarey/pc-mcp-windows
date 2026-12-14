@@ -17,6 +17,20 @@ use serde_json::{Value, json};
 
 use crate::protocol::CacheMeta;
 
+macro_rules! host_desc {
+    ($before:literal, $after:literal) => {{
+        #[cfg(windows)]
+        {
+            concat!($before, "local Windows PC", $after)
+        }
+        #[cfg(not(windows))]
+        {
+            concat!($before, "local Linux PC", $after)
+        }
+    }};
+}
+pub(crate) use host_desc;
+
 /// Access-control policy for a single MCP tool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ToolPolicy {
@@ -338,5 +352,48 @@ mod tests {
         assert!(tool_policy("checkpoint_diff").is_none());
         assert!(tool_policy("checkpoint_restore").is_none());
         assert!(tool_policy("nonexistent_tool").is_none());
+    }
+
+    #[test]
+    fn schema_cache_describes_the_host_os() {
+        let cache = SchemaCache::new();
+        let bytes = cache.get(
+            SecurityProfile::Elevated,
+            ComputerScope::Act,
+            false,
+            true,
+        );
+        let text = std::str::from_utf8(&bytes).expect("utf8 tools/list");
+        let parsed: Value = serde_json::from_slice(&bytes).expect("valid json");
+        let shell = parsed["tools"]
+            .as_array()
+            .expect("tools array")
+            .iter()
+            .find(|tool| tool["name"] == "shell_run")
+            .expect("shell_run");
+
+        assert!(text.contains(crate::protocol::HOST_OS_LABEL));
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                shell["description"],
+                "Run a PowerShell shell command inside a workspace on the user's local Windows PC with optional working directory, timeout, and background execution."
+            );
+            assert!(text.contains("local Windows PC"));
+            assert!(text.contains("PowerShell shell command"));
+            assert!(!text.contains("local Linux PC"));
+            assert!(!text.contains("bash shell command"));
+        }
+        #[cfg(not(windows))]
+        {
+            assert_eq!(
+                shell["description"],
+                "Run a bash shell command inside a workspace on the user's local Linux PC with optional working directory, timeout, and background execution."
+            );
+            assert!(text.contains("local Linux PC"));
+            assert!(text.contains("bash shell command"));
+            assert!(!text.contains("local Windows PC"));
+            assert!(!text.contains("PowerShell shell command"));
+        }
     }
 }
