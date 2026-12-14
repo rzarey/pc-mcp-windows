@@ -21,7 +21,7 @@ Kamu adalah worker **Lane X** (`grok-4.7`, `xhigh`) dalam Wave 3 Windows port `p
    - `ensure_default_config_file`: perbaiki **bug backslash TOML** (`data_dir = "C:\Users\..."` rusak saat di-parse ulang!) dengan helper `escape_toml_basic_string` (`\` -> `\\`, `"` -> `\"`), sesuaikan header komentar ke Windows, dan tambahkan unit test round-trip `PcConfig::from_toml_str` dengan path Windows berspasi & backslash.
    - Auto-mount `"home"`: fallback `HOME` -> `USERPROFILE`.
    - Tambahkan unit test `parse_workspace_spec` untuk `repo=C:\Users\dev\repo:rw` & `repo=C:\Users\dev\repo`.
-   - Perbarui `HELP_TEXT` & `run_doctor` agar ramah Windows (jangan lapor systemd missing sebagai kekurangan di Windows).
+   - Perbarui `HELP_TEXT` & `run_doctor` agar ramah Windows (jangan lapor systemd missing sebagai kekurangan di Windows), serta panggil `pc_computer::check_desktop_supported(config.enable_desktop)` saat `--enable-desktop` diaktifkan.
 2. **`tests/security_jail.rs` & `tests/src/lib.rs`**:
    - Tambahkan `#[cfg(windows)]` test **NTFS Directory Junction** escape (`cmd /C mklink /J` — berjalan tanpa hak Admin) dan pastikan ditolak `Forbidden`.
    - Tambahkan `#[cfg(windows)]` conditional symlink test (skip rapi HANYA jika OS mengembalikan `ERROR_PRIVILEGE_NOT_HELD` / 1314).

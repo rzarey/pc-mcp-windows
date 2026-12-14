@@ -16,8 +16,8 @@ Dokumen pemulihan dan status orkestrasi. Orkestrator memperbarui tabel ini setia
 | ID | Wave / Tahap | Lane & Model | Worktree | Claimed Ownership Paths | Dispatch ID | Commits (`base..head`) | Gate Evidence | Status |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | **F0** | Fase 0: Toolchain MSVC + Antigravity Setup | Orkestrator | `current` | Lingkungan host + branch `feat/windows-native-port` | — | `6f343e2..HEAD` | `rustc 1.100.1 (x86_64-pc-windows-msvc)`, `MSVC 14.44.35207` `link.exe`, `Python 3.12.10` `[PASS]` | `DONE` |
-| **W1-G** | Wave 1: OS/Crypto/FS/Core | Lane G (`gemini-4-hydrogen` `medium`) | `w1-metal-core` | `crates/pc-metal/**`, `crates/pc-core/**` | — | — | — | `PENDING` |
-| **W1-X** | Wave 1: Schemas/Computer/Tunnel/Systemd | Lane X (`grok-4.7` `xhigh`) | `w1-schemas-computer-cli` | `crates/pc-mcp/**`, `crates/pc-computer/**`, `crates/pc-cli/src/tunnel.rs`, `crates/pc-cli/src/systemd.rs` | — | — | — | `PENDING` |
+| **W1-G** | Wave 1: OS/Crypto/FS/Core | Lane G (`gemini-4-hydrogen` `medium`) | `w1-metal-core` | `crates/pc-metal/**`, `crates/pc-core/**` | `ctx_0b35493919a9` (`task_e42add452db5`) | `298ba5a..26f91ae` | `metal: 25`, `core: 28`, `auth: 15`, clippy `-D warnings` clean | `DONE` |
+| **W1-X** | Wave 1: Schemas/Computer/Tunnel/Systemd | Lane X (`grok-4.7` `xhigh`) | `w1-schemas-computer-cli` | `crates/pc-mcp/**`, `crates/pc-computer/**`, `crates/pc-cli/src/tunnel.rs`, `crates/pc-cli/src/systemd.rs` | `ctx_0ec8615d28f5` (`task_7344f6cc8872`) | `298ba5a..135cbee` | `computer: 9`, clippy `-D warnings` clean, `workspace check` clean | `DONE` |
 | **W2-G** | Wave 2: Workspace Security & Jail | Lane G (`gemini-4-hydrogen` `medium`) | `w2-workspace-security` | `crates/pc-workspace/**` | — | — | — | `PENDING` |
 | **W2-X** | Wave 2: Exec, PowerShell & Python | Lane X (`grok-4.7` `xhigh`) | `w2-exec-windows` | `crates/pc-exec/**` | — | — | — | `PENDING` |
 | **W3-G** | Wave 3: TUI Windows & CLI Deps | Lane G (`gemini-4-hydrogen` `medium`) | `w3-cli-tui` | `crates/pc-cli/Cargo.toml`, `crates/pc-cli/src/tui.rs` | — | — | — | `PENDING` |
@@ -33,3 +33,4 @@ Dokumen pemulihan dan status orkestrasi. Orkestrator memperbarui tabel ini setia
 - **2026-12-14 — Win32 FFI Opsi A:** Menggunakan raw `extern "system"` declarations di `pc-metal` (`kernel32`, `ws2_32`, `bcrypt`) tanpa menambah crate eksternal. Alasan: menjaga biner `~2 MB` & desain zero-bloat.
 - **2026-12-14 — Orkestrasi 2 Model:** Membatasi subagent hanya pada `antigravity/gemini-4-hydrogen (medium)` dan `grok/grok-4.7 (xhigh)` secara paralel dengan batas file disjoint penuh per Wave.
 - **2026-12-14 — Target IDE Antigravity:** Menyelaraskan installer skill, konfigurasi MCP (`mcp_config.json`), dan dokumentasi CLI khusus untuk Antigravity IDE di Windows 11.
+- **2026-12-14 — `ComputerEngine::new -> Self` Seragam:** `ComputerEngine::new(state)` dipertahankan mengembalikan `Self` di semua OS (di Windows membungkus `WindowsComputerUseUnavailable` pada semua trait backend), dan ditambahkan helper `pc_computer::check_desktop_supported(enable_desktop)` untuk fail-fast `--enable-desktop` di `pc-cli/src/main.rs` pada Wave 3.
