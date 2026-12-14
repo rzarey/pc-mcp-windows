@@ -4,7 +4,7 @@ Dokumen pemulihan dan status orkestrasi. Orkestrator memperbarui tabel ini setia
 
 - **Target Branch:** `feat/windows-native-port`
 - **Base Commit:** `7b91d17`
-- **Active Orca Run ID:** `(belum dibuat — dibuat pada Fase 0)`
+- **Active Orca Run ID:** `run_c5e133bccb6d`
 - **Worker Profiles (Terkunci):**
   - **Lane G:** `--agent antigravity --model gemini-4-hydrogen --effort medium`
   - **Lane X:** `--agent grok --model grok-4.7 --effort xhigh`
@@ -15,7 +15,7 @@ Dokumen pemulihan dan status orkestrasi. Orkestrator memperbarui tabel ini setia
 
 | ID | Wave / Tahap | Lane & Model | Worktree | Claimed Ownership Paths | Dispatch ID | Commits (`base..head`) | Gate Evidence | Status |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **F0** | Fase 0: Toolchain MSVC + Antigravity Setup | Orkestrator | `current` | Lingkungan host + branch `feat/windows-native-port` | — | — | Pending (`rustc >= 1.85` belum terpasang) | `PENDING` |
+| **F0** | Fase 0: Toolchain MSVC + Antigravity Setup | Orkestrator | `current` | Lingkungan host + branch `feat/windows-native-port` | — | `6f343e2..HEAD` | `rustc 1.100.1 (x86_64-pc-windows-msvc)`, `MSVC 14.44.35207` `link.exe`, `Python 3.12.10` `[PASS]` | `DONE` |
 | **W1-G** | Wave 1: OS/Crypto/FS/Core | Lane G (`gemini-4-hydrogen` `medium`) | `w1-metal-core` | `crates/pc-metal/**`, `crates/pc-core/**` | — | — | — | `PENDING` |
 | **W1-X** | Wave 1: Schemas/Computer/Tunnel/Systemd | Lane X (`grok-4.7` `xhigh`) | `w1-schemas-computer-cli` | `crates/pc-mcp/**`, `crates/pc-computer/**`, `crates/pc-cli/src/tunnel.rs`, `crates/pc-cli/src/systemd.rs` | — | — | — | `PENDING` |
 | **W2-G** | Wave 2: Workspace Security & Jail | Lane G (`gemini-4-hydrogen` `medium`) | `w2-workspace-security` | `crates/pc-workspace/**` | — | — | — | `PENDING` |
