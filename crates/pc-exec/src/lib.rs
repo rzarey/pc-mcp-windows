@@ -64,12 +64,12 @@ impl ExecEngine {
                 .iter()
                 .find(|m| m.alias == alias)
                 .cloned()
-                .ok_or_else(|| {
-                    PcError::NotFound(format!("workspace alias '{alias}' not found"))
-                })?,
-            None => cfg.workspaces.first().cloned().ok_or_else(|| {
-                PcError::NotFound("no workspaces are configured".to_owned())
-            })?,
+                .ok_or_else(|| PcError::NotFound(format!("workspace alias '{alias}' not found")))?,
+            None => cfg
+                .workspaces
+                .first()
+                .cloned()
+                .ok_or_else(|| PcError::NotFound("no workspaces are configured".to_owned()))?,
         };
 
         if !mount.path.is_dir() {
@@ -198,9 +198,10 @@ impl ExecEngine {
                 )
             })?;
 
+            let shell_name = shell::default_shell_name().to_owned();
             let summary = self.jobs.spawn_job(
                 mount.alias.clone(),
-                "bash".to_owned(),
+                shell_name.clone(),
                 cmd,
                 req.timeout_secs,
                 permit,
@@ -208,7 +209,7 @@ impl ExecEngine {
 
             return Ok(ExecRunResponse {
                 workspace: mount.alias,
-                program: "bash".to_owned(),
+                program: shell_name,
                 job_id: Some(summary.job_id),
                 exit_code: None,
                 timed_out: false,
@@ -229,24 +230,15 @@ impl ExecEngine {
     pub fn git_run(&self, req: GitRequest) -> Result<ExecRunResponse, PcError> {
         let mount = self.resolve_workspace(req.workspace.as_deref())?;
         let writes_paused = self.state.writes_paused.load(Ordering::Acquire);
-        let readonly = python_and_git::validate_git_request(
-            &req,
-            writes_paused,
-            mount.mode,
-            &mount.alias,
-        )?;
+        let readonly =
+            python_and_git::validate_git_request(&req, writes_paused, mount.mode, &mount.alias)?;
         let workdir = shell::resolve_shell_cwd(&mount.path, req.cwd.as_deref())?;
 
         let _permit = self.semaphore.acquire_owned();
 
         if readonly && req.args.first().map(String::as_str) == Some("status") {
-            let out = git::run_hardened_git(
-                mount.alias,
-                "status",
-                req.args,
-                &workdir,
-                req.max_bytes,
-            )?;
+            let out =
+                git::run_hardened_git(mount.alias, "status", req.args, &workdir, req.max_bytes)?;
             return Ok(ExecRunResponse {
                 workspace: out.workspace,
                 program: "git".to_owned(),

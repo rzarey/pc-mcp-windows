@@ -1,7 +1,10 @@
 use std::collections::{HashMap, VecDeque};
 use std::io::Read;
+#[cfg(unix)]
 use std::os::fd::{AsRawFd, RawFd};
-use std::process::{Child, Command, Stdio};
+#[cfg(unix)]
+use std::process::Stdio;
+use std::process::{Child, Command};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -26,6 +29,7 @@ pub const DEFAULT_BACKGROUND_TIMEOUT_SECS: u64 = 1800;
 pub const MAX_BACKGROUND_TIMEOUT_SECS: u64 = 3600;
 
 /// Grace period after `SIGTERM` before escalating to `SIGKILL` during cancellation.
+#[cfg(unix)]
 const CANCEL_GRACE_PERIOD: Duration = Duration::from_secs(2);
 
 /// Pure-std bounded counting semaphore replacing `tokio::sync::Semaphore`.
@@ -243,8 +247,8 @@ impl MonotonicLogBuffer {
             bytes.push(*b);
         }
 
-        let next_offset = effective_offset
-            .saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
+        let next_offset =
+            effective_offset.saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
 
         LogReadChunk {
             bytes,
@@ -387,11 +391,14 @@ impl JobRegistry {
         let stdout_pipe = child.stdout.take();
         let stderr_pipe = child.stderr.take();
 
-        if let Some(ref pipe) = stdout_pipe {
-            let _ = pc_metal::epoll_rt::set_nonblocking(pipe.as_raw_fd(), true);
-        }
-        if let Some(ref pipe) = stderr_pipe {
-            let _ = pc_metal::epoll_rt::set_nonblocking(pipe.as_raw_fd(), true);
+        #[cfg(unix)]
+        {
+            if let Some(ref pipe) = stdout_pipe {
+                let _ = pc_metal::epoll_rt::set_nonblocking(pipe.as_raw_fd(), true);
+            }
+            if let Some(ref pipe) = stderr_pipe {
+                let _ = pc_metal::epoll_rt::set_nonblocking(pipe.as_raw_fd(), true);
+            }
         }
 
         let job_id = pc_core::util::uuid_v4();
@@ -533,7 +540,8 @@ impl JobRegistry {
                 let job_id = req.job_id.as_deref().ok_or_else(|| {
                     PcError::InvalidInput("job_id is required for exec_manage poll".to_owned())
                 })?;
-                let poll = self.poll(job_id, req.stdout_offset, req.stderr_offset, req.max_bytes)?;
+                let poll =
+                    self.poll(job_id, req.stdout_offset, req.stderr_offset, req.max_bytes)?;
                 Ok(ExecManageResponse {
                     action: ExecManageAction::Poll,
                     jobs: None,
@@ -557,11 +565,8 @@ impl JobRegistry {
     }
 }
 
-fn drain_job_pipe<R: Read>(
-    reader: &mut R,
-    state: &Arc<Mutex<JobState>>,
-    is_stdout: bool,
-) -> bool {
+#[cfg(unix)]
+fn drain_job_pipe<R: Read>(reader: &mut R, state: &Arc<Mutex<JobState>>, is_stdout: bool) -> bool {
     let mut buf = [0u8; 8192];
     loop {
         match reader.read(&mut buf) {
@@ -581,6 +586,7 @@ fn drain_job_pipe<R: Read>(
     }
 }
 
+#[cfg(unix)]
 fn supervise_background_job(
     mut child: Child,
     mut stdout_pipe: Option<std::process::ChildStdout>,
@@ -604,10 +610,7 @@ fn supervise_background_job(
         }
 
         if stdout_pipe.is_some() || stderr_pipe.is_some() {
-            let rem_ms = deadline
-                .saturating_duration_since(now)
-                .as_millis()
-                .min(50);
+            let rem_ms = deadline.saturating_duration_since(now).as_millis().min(50);
             let poll_ms = i32::try_from(rem_ms).unwrap_or(50).max(1);
             let out_fd: Option<RawFd> = stdout_pipe.as_ref().map(AsRawFd::as_raw_fd);
             let err_fd: Option<RawFd> = stderr_pipe.as_ref().map(AsRawFd::as_raw_fd);
@@ -685,8 +688,143 @@ fn graceful_terminate(child: &mut Child) {
         }
     }
 
-    let _ = child.kill();
+    crate::runner::kill_process_tree(child);
     let _ = child.wait();
+}
+
+#[cfg(windows)]
+enum JobPipeMsg {
+    Out(Vec<u8>),
+    Err(Vec<u8>),
+    OutEof,
+    ErrEof,
+}
+
+#[cfg(windows)]
+fn supervise_background_job(
+    mut child: Child,
+    stdout_pipe: Option<std::process::ChildStdout>,
+    stderr_pipe: Option<std::process::ChildStderr>,
+    state: Arc<Mutex<JobState>>,
+    cancel_flag: Arc<AtomicBool>,
+    timeout: Duration,
+) {
+    let deadline = Instant::now() + timeout;
+    let (tx, rx) = std::sync::mpsc::channel::<JobPipeMsg>();
+    let mut pending: u8 = 0;
+
+    if let Some(mut pipe) = stdout_pipe {
+        pending = pending.saturating_add(1);
+        let tx_out = tx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("pc-job-out".to_owned())
+            .spawn(move || {
+                let mut buf = [0u8; 8192];
+                loop {
+                    match pipe.read(&mut buf) {
+                        Ok(0) | Err(_) => {
+                            let _ = tx_out.send(JobPipeMsg::OutEof);
+                            break;
+                        }
+                        Ok(n) => {
+                            if tx_out.send(JobPipeMsg::Out(buf[..n].to_vec())).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+        if spawned.is_err() {
+            pending = pending.saturating_sub(1);
+        }
+    }
+    if let Some(mut pipe) = stderr_pipe {
+        pending = pending.saturating_add(1);
+        let tx_err = tx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("pc-job-err".to_owned())
+            .spawn(move || {
+                let mut buf = [0u8; 8192];
+                loop {
+                    match pipe.read(&mut buf) {
+                        Ok(0) | Err(_) => {
+                            let _ = tx_err.send(JobPipeMsg::ErrEof);
+                            break;
+                        }
+                        Ok(n) => {
+                            if tx_err.send(JobPipeMsg::Err(buf[..n].to_vec())).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+        if spawned.is_err() {
+            pending = pending.saturating_sub(1);
+        }
+    }
+    drop(tx);
+
+    let (final_status, exit_code) = loop {
+        if cancel_flag.load(Ordering::Acquire) {
+            graceful_terminate(&mut child);
+            break (JobStatus::Cancelled, None);
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            graceful_terminate(&mut child);
+            break (JobStatus::TimedOut, None);
+        }
+
+        if pending == 0 {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    let code = status.code();
+                    let st = if code == Some(0) {
+                        JobStatus::Completed
+                    } else {
+                        JobStatus::Failed
+                    };
+                    break (st, code);
+                }
+                Ok(None) => {
+                    std::thread::sleep(Duration::from_millis(20));
+                    continue;
+                }
+                Err(_) => break (JobStatus::Failed, None),
+            }
+        }
+
+        let wait = deadline
+            .saturating_duration_since(now)
+            .min(Duration::from_millis(50));
+        match rx.recv_timeout(wait) {
+            Ok(JobPipeMsg::Out(chunk)) => {
+                state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .stdout
+                    .append(&chunk);
+            }
+            Ok(JobPipeMsg::Err(chunk)) => {
+                state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .stderr
+                    .append(&chunk);
+            }
+            Ok(JobPipeMsg::OutEof | JobPipeMsg::ErrEof) => {
+                pending = pending.saturating_sub(1);
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => pending = 0,
+        }
+    };
+
+    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+    guard.status = final_status;
+    guard.exit_code = exit_code;
+    guard.finished_at = Some(pc_core::util::utc_now_rfc3339());
 }
 
 #[cfg(test)]
@@ -694,6 +832,24 @@ fn graceful_terminate(child: &mut Child) {
 mod tests {
     use super::*;
     use crate::runner::build_safe_command;
+
+    #[cfg(unix)]
+    fn background_echo_command(dir: &std::path::Path) -> Command {
+        build_safe_command("echo", &["job_output_line".to_owned()], dir)
+    }
+
+    #[cfg(windows)]
+    fn background_echo_command(dir: &std::path::Path) -> Command {
+        build_safe_command(
+            "cmd.exe",
+            &[
+                "/d".to_owned(),
+                "/c".to_owned(),
+                "echo job_output_line".to_owned(),
+            ],
+            dir,
+        )
+    }
 
     #[test]
     fn monotonic_log_buffer_tracks_offsets_and_trims_oldest() {
@@ -729,19 +885,29 @@ mod tests {
         let sem = Arc::new(SyncSemaphore::new(2));
 
         let permit = sem.acquire_owned();
-        let cmd = build_safe_command("echo", &["job_output_line".to_owned()], dir.path());
+        let cmd = background_echo_command(dir.path());
         let summary = registry
-            .spawn_job("main".to_owned(), "echo".to_owned(), cmd, Some(10), permit)
+            .spawn_job("main".to_owned(), "echo".to_owned(), cmd, Some(20), permit)
             .unwrap();
 
-        // Wait briefly for echo to finish
-        std::thread::sleep(Duration::from_millis(150));
+        let poll_deadline = Instant::now() + Duration::from_secs(20);
+        let poll1 = loop {
+            let poll = registry.poll(&summary.job_id, 0, 0, Some(4096)).unwrap();
+            if poll.stdout.contains("job_output_line") {
+                break poll;
+            }
+            assert!(
+                Instant::now() < poll_deadline,
+                "job never printed output; status={:?} stderr={}",
+                poll.summary.status,
+                poll.stderr
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        };
 
         let list = registry.list();
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].job_id, summary.job_id);
-
-        let poll1 = registry.poll(&summary.job_id, 0, 0, Some(4096)).unwrap();
         assert!(poll1.stdout.contains("job_output_line"));
         assert!(poll1.next_stdout_offset > 0);
 

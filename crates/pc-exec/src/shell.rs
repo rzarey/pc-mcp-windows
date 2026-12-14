@@ -1,8 +1,14 @@
+#[cfg(unix)]
 use std::io::{Read, Write};
+#[cfg(unix)]
 use std::os::fd::{AsRawFd, RawFd};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
+#[cfg(unix)]
+use std::process::{Child, ChildStderr, ChildStdin, ChildStdout};
+use std::process::{Command, Stdio};
+#[cfg(unix)]
 use std::sync::{Arc, Mutex, OnceLock};
+#[cfg(unix)]
 use std::time::{Duration, Instant};
 
 use pc_core::{MountMode, PcError, SecurityProfile};
@@ -10,10 +16,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::ExecRunResponse;
 use crate::runner::{
-    DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_TIMEOUT_SECS, MAX_CALLER_OUTPUT_BYTES, MAX_CAPTURE_BYTES,
-    MAX_TIMEOUT_SECS, compact_output, execute_bounded_command, redact_secrets,
-    remaining_timeout_ms,
+    DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_TIMEOUT_SECS, MAX_CALLER_OUTPUT_BYTES, MAX_TIMEOUT_SECS,
+    apply_env_keys, execute_bounded_command,
 };
+#[cfg(unix)]
+use crate::runner::{MAX_CAPTURE_BYTES, compact_output, redact_secrets, remaining_timeout_ms};
 
 /// Safe environment variable allowlist passed to spawned shell child processes,
 /// including desktop/session variables so Linux/KDE tooling works smoothly.
@@ -27,15 +34,43 @@ pub const SHELL_ENV_ALLOWLIST: &[&str] = &[
     "XDG_RUNTIME_DIR",
     "DISPLAY",
     "WAYLAND_DISPLAY",
+    "SystemRoot",
+    "WINDIR",
+    "SystemDrive",
+    "COMSPEC",
+    "PATHEXT",
+    "TEMP",
+    "TMP",
+    "USERPROFILE",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "PROGRAMDATA",
+    "USERNAME",
+    "COMPUTERNAME",
+    "OS",
+    "PROCESSOR_ARCHITECTURE",
+    "NUMBER_OF_PROCESSORS",
+    "PSModulePath",
+    "CARGO_HOME",
+    "RUSTUP_HOME",
+    "PYTHONUTF8",
+    "PYTHONIOENCODING",
+    "GIT_EXEC_PATH",
+    "GIT_TEMPLATE_DIR",
+    "SSL_CERT_FILE",
 ];
 
 /// Maximum wall-clock timeout (seconds) eligible for the warm persistent shell fast path.
 pub const WARM_SHELL_MAX_TIMEOUT_SECS: u64 = 30;
 
 /// Maximum command length (bytes) sent over the warm persistent shell fast path.
+#[cfg(unix)]
 const MAX_WARM_COMMAND_BYTES: usize = 32 * 1024;
 
 /// Global lazily initialized warm persistent shell worker.
+#[cfg(unix)]
 static GLOBAL_WARM_SHELL_WORKER: OnceLock<WarmShellWorker> = OnceLock::new();
 
 fn default_elevated_profile() -> SecurityProfile {
@@ -68,6 +103,7 @@ pub struct ShellRunRequest {
 }
 
 #[derive(Debug)]
+#[cfg(unix)]
 struct WarmShellProcess {
     child: Child,
     stdin: ChildStdin,
@@ -78,6 +114,7 @@ struct WarmShellProcess {
     last_workdir: Option<PathBuf>,
 }
 
+#[cfg(unix)]
 impl Drop for WarmShellProcess {
     fn drop(&mut self) {
         let _ = self.child.kill();
@@ -88,16 +125,19 @@ impl Drop for WarmShellProcess {
 /// Thread-safe, lazily spawned persistent POSIX shell worker (`/bin/dash` on Linux when available,
 /// otherwise `/bin/sh`) that amortizes shell process startup across foreground `shell_run` calls.
 #[derive(Debug, Clone, Default)]
+#[cfg(unix)]
 pub struct WarmShellWorker {
     inner: Arc<Mutex<Option<WarmShellProcess>>>,
 }
 
+#[cfg(unix)]
 enum RoundTripError {
     Io,
     Protocol,
     TimedOut,
 }
 
+#[cfg(unix)]
 enum WarmShellOutcome {
     Completed {
         exit_code: i32,
@@ -112,10 +152,12 @@ enum WarmShellOutcome {
 
 /// Returns the process-wide shared warm persistent shell worker.
 #[must_use]
+#[cfg(unix)]
 pub fn global_warm_shell_worker() -> &'static WarmShellWorker {
     GLOBAL_WARM_SHELL_WORKER.get_or_init(WarmShellWorker::new)
 }
 
+#[cfg(unix)]
 impl WarmShellWorker {
     /// Creates a new `WarmShellWorker` (spawns lazily on the first eligible shell invocation).
     #[must_use]
@@ -163,8 +205,7 @@ impl WarmShellWorker {
                 return Ok(WarmShellOutcome::FallbackToOneShot);
             };
             let needs_cd = proc.last_workdir.as_deref() != Some(workdir);
-            let script =
-                build_warm_wrapper_script(cwd_str, command, &sentinel, needs_cd, nofork);
+            let script = build_warm_wrapper_script(cwd_str, command, &sentinel, needs_cd, nofork);
             let deadline = Instant::now() + Duration::from_secs(timeout_secs);
 
             let round_trip_res = worker_round_trip(
@@ -212,6 +253,7 @@ impl WarmShellWorker {
     }
 }
 
+#[cfg(unix)]
 fn resolve_warm_shell_bin() -> &'static str {
     #[cfg(target_os = "linux")]
     {
@@ -222,6 +264,7 @@ fn resolve_warm_shell_bin() -> &'static str {
     "/bin/sh"
 }
 
+#[cfg(unix)]
 fn generate_sentinel() -> String {
     let mut bytes = [0u8; 8];
     let hex = if pc_core::util::csprng_fill(&mut bytes).is_ok() {
@@ -236,6 +279,7 @@ fn generate_sentinel() -> String {
     format!("__PC_SH_DONE_{hex}__")
 }
 
+#[cfg(unix)]
 fn shell_single_quote(input: &str) -> String {
     let mut out = String::with_capacity(input.len() + 2);
     out.push('\'');
@@ -256,6 +300,7 @@ fn shell_single_quote(input: &str) -> String {
 /// Conservatively returns `false` for any command that could mutate persistent shell state
 /// (working directory, environment/shell variables, options, traps, aliases, umask,
 /// positional parameters, functions, or background jobs) or has unbalanced quoting.
+#[cfg(unix)]
 fn is_nofork_safe(command: &str) -> bool {
     let trimmed = command.trim();
     if trimmed.is_empty() {
@@ -420,6 +465,7 @@ fn is_nofork_safe(command: &str) -> bool {
     !in_single && !in_double
 }
 
+#[cfg(unix)]
 fn is_state_mutating_command(word: &str) -> bool {
     matches!(
         word,
@@ -448,6 +494,7 @@ fn is_state_mutating_command(word: &str) -> bool {
     )
 }
 
+#[cfg(unix)]
 fn is_command_prefix_keyword(word: &str) -> bool {
     matches!(
         word,
@@ -464,6 +511,7 @@ fn is_command_prefix_keyword(word: &str) -> bool {
     )
 }
 
+#[cfg(unix)]
 fn is_shell_var_assignment(word: &str) -> bool {
     let Some((name, _)) = word.split_once('=') else {
         return false;
@@ -476,6 +524,7 @@ fn is_shell_var_assignment(word: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
+#[cfg(unix)]
 fn build_warm_wrapper_script(
     cwd: &str,
     command: &str,
@@ -512,15 +561,11 @@ fn build_warm_wrapper_script(
     }
 }
 
+#[cfg(unix)]
 fn spawn_warm_shell_process(workdir: &Path) -> Result<WarmShellProcess, PcError> {
     let shell_bin = resolve_warm_shell_bin();
     let mut cmd = Command::new(shell_bin);
-    cmd.env_clear();
-    for key in SHELL_ENV_ALLOWLIST {
-        if let Some(val) = std::env::var_os(key) {
-            cmd.env(key, val);
-        }
-    }
+    apply_env_keys(&mut cmd, SHELL_ENV_ALLOWLIST);
     cmd.current_dir(workdir);
     cmd.stdin(Stdio::piped());
     cmd.stdout(Stdio::piped());
@@ -545,12 +590,16 @@ fn spawn_warm_shell_process(workdir: &Path) -> Result<WarmShellProcess, PcError>
     pc_metal::epoll_rt::set_nonblocking(stdout.as_raw_fd(), true).map_err(|err| {
         let _ = child.kill();
         let _ = child.wait();
-        PcError::Internal(format!("failed to set warm shell stdout nonblocking: {err}"))
+        PcError::Internal(format!(
+            "failed to set warm shell stdout nonblocking: {err}"
+        ))
     })?;
     pc_metal::epoll_rt::set_nonblocking(stderr.as_raw_fd(), true).map_err(|err| {
         let _ = child.kill();
         let _ = child.wait();
-        PcError::Internal(format!("failed to set warm shell stderr nonblocking: {err}"))
+        PcError::Internal(format!(
+            "failed to set warm shell stderr nonblocking: {err}"
+        ))
     })?;
 
     Ok(WarmShellProcess {
@@ -564,6 +613,7 @@ fn spawn_warm_shell_process(workdir: &Path) -> Result<WarmShellProcess, PcError>
     })
 }
 
+#[cfg(unix)]
 fn read_nonblocking_into<R: Read>(reader: &mut R, dst: &mut Vec<u8>) -> Result<(), RoundTripError> {
     let mut buf = [0u8; 8192];
     loop {
@@ -577,6 +627,7 @@ fn read_nonblocking_into<R: Read>(reader: &mut R, dst: &mut Vec<u8>) -> Result<(
     }
 }
 
+#[cfg(unix)]
 fn consume_stdout_pending(
     pending: &mut Vec<u8>,
     prefix: &[u8],
@@ -591,8 +642,7 @@ fn consume_stdout_pending(
         if let Some(nl_rel) = pending[after_prefix..].iter().position(|&b| b == b'\n') {
             let end_in_pending = after_prefix + nl_rel + 1;
             let code_bytes = &pending[after_prefix..after_prefix + nl_rel];
-            let code_str =
-                std::str::from_utf8(code_bytes).map_err(|_| RoundTripError::Protocol)?;
+            let code_str = std::str::from_utf8(code_bytes).map_err(|_| RoundTripError::Protocol)?;
             let exit_code = code_str
                 .trim()
                 .parse::<i32>()
@@ -622,6 +672,7 @@ fn consume_stdout_pending(
     Ok(None)
 }
 
+#[cfg(unix)]
 fn consume_stderr_pending(
     pending: &mut Vec<u8>,
     marker: &[u8],
@@ -645,6 +696,7 @@ fn consume_stderr_pending(
     false
 }
 
+#[cfg(unix)]
 fn worker_round_trip(
     proc: &mut WarmShellProcess,
     script_bytes: &[u8],
@@ -725,15 +777,10 @@ fn worker_round_trip(
     }
 
     let code = exit_code.ok_or(RoundTripError::Protocol)?;
-    Ok((
-        raw_stdout,
-        dropped_stdout,
-        code,
-        raw_stderr,
-        dropped_stderr,
-    ))
+    Ok((raw_stdout, dropped_stdout, code, raw_stderr, dropped_stderr))
 }
 
+#[cfg(unix)]
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() || haystack.len() < needle.len() {
         return None;
@@ -741,6 +788,7 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
+#[cfg(unix)]
 fn push_bounded(captured: &mut Vec<u8>, dropped: &mut usize, max_capture: usize, data: &[u8]) {
     if data.is_empty() {
         return;
@@ -755,6 +803,7 @@ fn push_bounded(captured: &mut Vec<u8>, dropped: &mut usize, max_capture: usize,
     }
 }
 
+#[cfg(unix)]
 fn looks_like_background_or_interactive(command: &str) -> bool {
     let trimmed = command.trim();
     if trimmed.ends_with('&')
@@ -778,6 +827,7 @@ fn looks_like_background_or_interactive(command: &str) -> bool {
     false
 }
 
+#[cfg(unix)]
 fn uses_bash_only_syntax(command: &str) -> bool {
     command.contains("[[")
         || command.contains("<<<")
@@ -795,18 +845,26 @@ pub fn is_warm_shell_eligible(
     custom_env: &[(&str, &str)],
     custom_shell: Option<&str>,
 ) -> bool {
-    if !custom_env.is_empty() || timeout_secs > WARM_SHELL_MAX_TIMEOUT_SECS {
-        return false;
+    #[cfg(windows)]
+    {
+        let _ = (command, timeout_secs, custom_env, custom_shell);
+        false
     }
-    if let Some(shell) = custom_shell {
-        if !matches!(shell, "/bin/sh" | "/bin/dash" | "sh" | "dash") {
+    #[cfg(unix)]
+    {
+        if !custom_env.is_empty() || timeout_secs > WARM_SHELL_MAX_TIMEOUT_SECS {
             return false;
         }
+        if let Some(shell) = custom_shell {
+            if !matches!(shell, "/bin/sh" | "/bin/dash" | "sh" | "dash") {
+                return false;
+            }
+        }
+        if command.len() > MAX_WARM_COMMAND_BYTES {
+            return false;
+        }
+        !looks_like_background_or_interactive(command) && !uses_bash_only_syntax(command)
     }
-    if command.len() > MAX_WARM_COMMAND_BYTES {
-        return false;
-    }
-    !looks_like_background_or_interactive(command) && !uses_bash_only_syntax(command)
 }
 
 /// Validates security profile, `writes_paused` gate, and workspace mount mode for `shell_run`.
@@ -852,13 +910,9 @@ pub fn validate_shell_command(command: &str) -> Result<(), PcError> {
 /// Resolves an optional subdirectory `rel_cwd` within `workspace_root`, rejecting `..`
 /// traversal, absolute paths outside the workspace, symlinks escaping the workspace,
 /// and non-directory targets.
-pub fn resolve_shell_cwd(
-    workspace_root: &Path,
-    rel_cwd: Option<&str>,
-) -> Result<PathBuf, PcError> {
-    let canonical_root = std::fs::canonicalize(workspace_root).map_err(|err| {
-        PcError::NotFound(format!("workspace root could not be resolved: {err}"))
-    })?;
+pub fn resolve_shell_cwd(workspace_root: &Path, rel_cwd: Option<&str>) -> Result<PathBuf, PcError> {
+    let canonical_root = std::fs::canonicalize(workspace_root)
+        .map_err(|err| PcError::NotFound(format!("workspace root could not be resolved: {err}")))?;
 
     let Some(raw) = rel_cwd else {
         return Ok(canonical_root);
@@ -883,7 +937,7 @@ pub fn resolve_shell_cwd(
         }
     }
 
-    let candidate = if rel_path.is_absolute() {
+    let candidate = if rel_path.is_absolute() || rel_path.has_root() {
         let canonical_abs = match std::fs::canonicalize(rel_path) {
             Ok(path) => path,
             Err(_) => {
@@ -926,8 +980,68 @@ pub fn resolve_shell_cwd(
     Ok(candidate)
 }
 
-/// Constructs a `std::process::Command` executing `bash -c <command>` in `workdir`
-/// with a curated safe environment including Linux/KDE session variables.
+/// `bash` on Unix and `powershell` on Windows.
+#[must_use]
+pub fn default_shell_name() -> &'static str {
+    #[cfg(windows)]
+    {
+        "powershell"
+    }
+    #[cfg(unix)]
+    {
+        "bash"
+    }
+}
+
+/// Runs `command` in its own scriptblock after a UTF-8 preamble.
+///
+/// The preamble must not be the last statement: Windows PowerShell would then
+/// report success and drop a native `$LASTEXITCODE`.
+#[cfg(windows)]
+fn powershell_command_script(user: &str) -> String {
+    format!(
+        "$ProgressPreference = 'SilentlyContinue'\r\n\
+         & {{\r\n\
+           [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false\r\n\
+           [Console]::InputEncoding = [Console]::OutputEncoding\r\n\
+           $OutputEncoding = [Console]::OutputEncoding\r\n\
+         }}\r\n\
+         {user}\r\n\
+         $__pc_ok = $?\r\n\
+         $__pc_code = $LASTEXITCODE\r\n\
+         if (-not $__pc_ok) {{\r\n\
+           if ($__pc_code -is [int] -and $__pc_code -ne 0) {{ exit $__pc_code }}\r\n\
+           exit 1\r\n\
+         }}\r\n\
+         if ($__pc_code -is [int] -and $__pc_code -ne 0) {{ exit $__pc_code }}\r\n\
+         exit 0\r\n"
+    )
+}
+
+#[cfg(unix)]
+fn command_for_shell(command: &str, custom_shell: Option<&str>) -> Command {
+    let shell_bin = custom_shell.unwrap_or("bash");
+    let mut cmd = Command::new(shell_bin);
+    cmd.args(["-c", command]);
+    cmd
+}
+
+#[cfg(windows)]
+fn command_for_shell(command: &str, custom_shell: Option<&str>) -> Command {
+    if let Some(shell) = custom_shell {
+        let mut cmd = Command::new(shell);
+        cmd.args(["-c", command]);
+        return cmd;
+    }
+    let script = powershell_command_script(command);
+    let mut cmd = Command::new(crate::runner::powershell_executable());
+    cmd.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
+    cmd
+}
+
+/// Constructs a shell `Command` for `command` in `workdir`.
+///
+/// Unix uses `bash -c`. Windows uses `powershell.exe -NoProfile -NonInteractive -Command`.
 pub fn build_shell_command(command: &str, workdir: &Path) -> Command {
     build_shell_command_with_options(command, workdir, &[], None)
 }
@@ -938,15 +1052,8 @@ fn build_shell_command_with_options(
     custom_env: &[(&str, &str)],
     custom_shell: Option<&str>,
 ) -> Command {
-    let shell_bin = custom_shell.unwrap_or("bash");
-    let mut cmd = Command::new(shell_bin);
-    cmd.args(["-c", command]);
-    cmd.env_clear();
-    for key in SHELL_ENV_ALLOWLIST {
-        if let Some(val) = std::env::var_os(key) {
-            cmd.env(key, val);
-        }
-    }
+    let mut cmd = command_for_shell(command, custom_shell);
+    apply_env_keys(&mut cmd, SHELL_ENV_ALLOWLIST);
     for (key, val) in custom_env {
         cmd.env(key, val);
     }
@@ -957,8 +1064,13 @@ fn build_shell_command_with_options(
     cmd
 }
 
+#[cfg(unix)]
+type WarmShellRef<'a> = Option<&'a WarmShellWorker>;
+#[cfg(windows)]
+type WarmShellRef<'a> = Option<&'a ()>;
+
 /// Executes a foreground shell command using the global warm persistent shell worker when
-/// eligible, transparently falling back to one-shot `bash -c` execution otherwise.
+/// eligible, transparently falling back to one-shot execution otherwise.
 pub fn run_shell(
     workspace_alias: String,
     workspace_root: &Path,
@@ -966,20 +1078,37 @@ pub fn run_shell(
     writes_paused: bool,
     req: ShellRunRequest,
 ) -> Result<ExecRunResponse, PcError> {
-    run_shell_with_options(
-        workspace_alias,
-        workspace_root,
-        mount_mode,
-        writes_paused,
-        req,
-        &[],
-        None,
-        Some(global_warm_shell_worker()),
-    )
+    #[cfg(unix)]
+    {
+        return run_shell_with_options(
+            workspace_alias,
+            workspace_root,
+            mount_mode,
+            writes_paused,
+            req,
+            &[],
+            None,
+            Some(global_warm_shell_worker()),
+        );
+    }
+    #[cfg(windows)]
+    {
+        run_shell_with_options(
+            workspace_alias,
+            workspace_root,
+            mount_mode,
+            writes_paused,
+            req,
+            &[],
+            None,
+            None,
+        )
+    }
 }
 
 /// Executes a foreground shell command using an optional explicit `WarmShellWorker`,
-/// falling back to one-shot `bash -c` execution when ineligible or on worker fallback.
+/// falling back to one-shot execution when ineligible or on worker fallback.
+#[cfg(unix)]
 pub fn run_shell_with_worker(
     workspace_alias: String,
     workspace_root: &Path,
@@ -1011,7 +1140,7 @@ pub fn run_shell_with_options(
     req: ShellRunRequest,
     custom_env: &[(&str, &str)],
     custom_shell: Option<&str>,
-    worker: Option<&WarmShellWorker>,
+    worker: WarmShellRef<'_>,
 ) -> Result<ExecRunResponse, PcError> {
     validate_shell_policy(req.profile, writes_paused, mount_mode, &workspace_alias)?;
     validate_shell_command(&req.command)?;
@@ -1026,11 +1155,15 @@ pub fn run_shell_with_options(
         .unwrap_or(DEFAULT_MAX_OUTPUT_BYTES)
         .clamp(256, MAX_CALLER_OUTPUT_BYTES);
 
-    let started = Instant::now();
-
+    #[cfg(windows)]
+    {
+        let _ = worker;
+    }
+    #[cfg(unix)]
     if !req.background
         && is_warm_shell_eligible(&req.command, clamped_timeout, custom_env, custom_shell)
     {
+        let started = Instant::now();
         if let Some(warm_worker) = worker {
             match warm_worker.execute(&req.command, &workdir, clamped_timeout)? {
                 WarmShellOutcome::Completed {
@@ -1086,7 +1219,7 @@ pub fn run_shell_with_options(
 
     let cmd = build_shell_command_with_options(&req.command, &workdir, custom_env, custom_shell);
     let outcome = execute_bounded_command(cmd, clamped_timeout, clamped_budget)?;
-    let program = custom_shell.unwrap_or("bash").to_owned();
+    let program = custom_shell.unwrap_or(default_shell_name()).to_owned();
 
     Ok(ExecRunResponse {
         workspace: workspace_alias,
@@ -1131,13 +1264,15 @@ mod tests {
         ));
 
         // Standard + unpaused + ReadWrite succeeds
-        assert!(validate_shell_policy(
-            SecurityProfile::Standard,
-            false,
-            MountMode::ReadWrite,
-            "main"
-        )
-        .is_ok());
+        assert!(
+            validate_shell_policy(
+                SecurityProfile::Standard,
+                false,
+                MountMode::ReadWrite,
+                "main"
+            )
+            .is_ok()
+        );
 
         // writes_paused returns Locked
         assert!(matches!(
@@ -1162,13 +1297,15 @@ mod tests {
         ));
 
         // Elevated + unpaused + ReadWrite succeeds
-        assert!(validate_shell_policy(
-            SecurityProfile::Elevated,
-            false,
-            MountMode::ReadWrite,
-            "main"
-        )
-        .is_ok());
+        assert!(
+            validate_shell_policy(
+                SecurityProfile::Elevated,
+                false,
+                MountMode::ReadWrite,
+                "main"
+            )
+            .is_ok()
+        );
     }
 
     #[test]
@@ -1227,6 +1364,7 @@ mod tests {
         ));
     }
 
+    #[cfg(unix)]
     #[test]
     fn build_shell_command_runs_bash_pipeline_in_workdir() {
         let dir = pc_core::util::TempDir::new().unwrap();
@@ -1243,11 +1381,14 @@ mod tests {
         assert!(outcome.stdout.contains(resolved.to_str().unwrap()));
     }
 
+    #[cfg(unix)]
     #[test]
     fn nofork_safety_allows_simple_commands_and_isolates_state_mutators() {
         assert!(is_nofork_safe("echo hello"));
         assert!(is_nofork_safe("echo hello_warm && echo warn_msg >&2"));
-        assert!(is_nofork_safe("pwd && printf '%s' \"${PC_LEAK_CHECK:-clean}\""));
+        assert!(is_nofork_safe(
+            "pwd && printf '%s' \"${PC_LEAK_CHECK:-clean}\""
+        ));
         assert!(is_nofork_safe("git status --porcelain=v1"));
         assert!(is_nofork_safe("./run_check.sh 2>&1"));
         assert!(is_nofork_safe("echo 'do not exit or cd & stay safe'"));
@@ -1274,6 +1415,7 @@ mod tests {
         assert!(!is_nofork_safe("echo \"unclosed"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn warm_shell_eligibility_filters_env_timeout_and_daemons() {
         assert!(is_warm_shell_eligible("echo hi && pwd", 10, &[], None));
@@ -1290,6 +1432,7 @@ mod tests {
         assert!(!is_warm_shell_eligible("nohup sleep 10", 10, &[], None));
     }
 
+    #[cfg(unix)]
     #[test]
     fn warm_shell_worker_isolates_state_propagates_exit_codes_and_recovers_from_timeout() {
         let dir = pc_core::util::TempDir::new().unwrap();
@@ -1434,5 +1577,94 @@ mod tests {
         assert!(!r6.timed_out);
         assert_eq!(r6.exit_code, Some(0));
         assert_eq!(r6.stdout, "oneshot_ok");
+    }
+
+    #[test]
+    fn shell_allowlist_includes_windows_core_env() {
+        for key in [
+            "SystemRoot",
+            "COMSPEC",
+            "TEMP",
+            "USERPROFILE",
+            "PSModulePath",
+            "SSL_CERT_FILE",
+        ] {
+            assert!(
+                SHELL_ENV_ALLOWLIST
+                    .iter()
+                    .any(|listed| listed.eq_ignore_ascii_case(key)),
+                "{key}"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    fn run_powershell(dir: &Path, command: &str, timeout_secs: u64) -> ExecRunResponse {
+        run_shell(
+            "test".to_owned(),
+            dir,
+            MountMode::ReadWrite,
+            false,
+            ShellRunRequest {
+                workspace: None,
+                command: command.to_owned(),
+                cwd: None,
+                timeout_secs: Some(timeout_secs),
+                max_output_bytes: Some(8192),
+                background: false,
+                profile: SecurityProfile::Elevated,
+            },
+        )
+        .unwrap()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_warm_shell_is_never_eligible() {
+        assert!(!is_warm_shell_eligible("Write-Output hi", 10, &[], None));
+        assert!(!is_warm_shell_eligible("exit 42", 30, &[], None));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn powershell_preserves_output_pipeline_and_exit_codes() {
+        let dir = pc_core::util::TempDir::new().unwrap();
+
+        let hello = run_powershell(dir.path(), "Write-Output 'héllo'", 30);
+        assert_eq!(hello.exit_code, Some(0), "stderr={}", hello.stderr);
+        assert!(hello.stdout.contains("héllo"), "stdout={}", hello.stdout);
+
+        let piped = run_powershell(
+            dir.path(),
+            "Write-Output 'hello' | ForEach-Object { $_.ToUpper() }",
+            30,
+        );
+        assert_eq!(piped.exit_code, Some(0), "stderr={}", piped.stderr);
+        assert!(piped.stdout.contains("HELLO"), "stdout={}", piped.stdout);
+
+        let exited = run_powershell(dir.path(), "exit 42", 30);
+        assert_eq!(exited.exit_code, Some(42), "stderr={}", exited.stderr);
+
+        let native = run_powershell(dir.path(), "cmd.exe /c exit 7", 30);
+        assert_eq!(native.exit_code, Some(7), "stderr={}", native.stderr);
+
+        let thrown = run_powershell(dir.path(), "throw 'boom'", 30);
+        assert_ne!(thrown.exit_code, Some(0));
+
+        let warned = run_powershell(dir.path(), "Write-Error 'boom'", 30);
+        assert_ne!(warned.exit_code, Some(0));
+        assert!(warned.stderr.contains("boom"), "stderr={}", warned.stderr);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn powershell_timeout_and_rooted_cwd_are_rejected() {
+        let dir = pc_core::util::TempDir::new().unwrap();
+        let timed = run_powershell(dir.path(), "Start-Sleep -Seconds 5", 1);
+        assert!(timed.timed_out, "exit={:?}", timed.exit_code);
+        assert!(matches!(
+            resolve_shell_cwd(dir.path(), Some("/etc")),
+            Err(PcError::Forbidden(_))
+        ));
     }
 }
