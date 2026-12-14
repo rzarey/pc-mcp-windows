@@ -135,8 +135,8 @@ Workspace Cargo (`edition = "2024"`, `rust-version = "1.85"`) dibagi menjadi **8
 
 1. **Clone repositori:**
    ```powershell
-   git clone https://github.com/<username-anda>/pc-mcp.git
-   cd pc-mcp
+   git clone https://github.com/rzarey/pc-mcp-windows.git
+   cd pc-mcp-windows
    ```
 2. **Pasang prasyarat (Rust `>= 1.85` `x86_64-pc-windows-msvc` + Visual Studio 2022 Build Tools C++):**
    - Jalankan pengecekan / instalasi otomatis:
