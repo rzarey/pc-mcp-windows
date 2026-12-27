@@ -1,0 +1,651 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PC-MCP Control</title>
+<style>
+  :root {
+    --bg: #ffffff;
+    --surface: #f8fafc;
+    --border: #cbd5e1;
+    --text: #0f172a;
+    --muted: #475569;
+    --accent: #0f766e;
+    --accent-fg: #ffffff;
+    --ok: #15803d;
+    --warn: #b45309;
+    --err: #b91c1c;
+    --err-bg: #fef2f2;
+    --code-bg: #f1f5f9;
+    --radius: 6px;
+    --font-sans: "Segoe UI", system-ui, -apple-system, sans-serif;
+    --font-mono: ui-monospace, SFMono-Regular, Consolas, monospace;
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #0f1419;
+      --surface: #161d24;
+      --border: #2d3845;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --accent: #2dd4bf;
+      --accent-fg: #042f2e;
+      --ok: #4ade80;
+      --warn: #fbbf24;
+      --err: #f87171;
+      --err-bg: #2a1416;
+      --code-bg: #1e293b;
+    }
+  }
+
+  :root[data-theme="dark"] {
+    --bg: #0f1419;
+    --surface: #161d24;
+    --border: #2d3845;
+    --text: #f1f5f9;
+    --muted: #94a3b8;
+    --accent: #2dd4bf;
+    --accent-fg: #042f2e;
+    --ok: #4ade80;
+    --warn: #fbbf24;
+    --err: #f87171;
+    --err-bg: #2a1416;
+    --code-bg: #1e293b;
+  }
+
+  * { box-sizing: border-box; }
+
+  body {
+    margin: 0;
+    padding: 16px;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--font-sans);
+    font-size: 13px;
+    line-height: 1.45;
+  }
+
+  button {
+    cursor: pointer;
+    font: inherit;
+    color: var(--text);
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    min-height: 36px;
+    padding: 6px 12px;
+    transition: background-color 120ms ease, border-color 120ms ease;
+  }
+
+  button:hover:not(:disabled) {
+    border-color: var(--accent);
+  }
+
+  button:active:not(:disabled) {
+    opacity: 0.85;
+  }
+
+  button:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+
+  button:disabled {
+    cursor: not-allowed;
+    opacity: 0.55;
+  }
+
+  .btn-primary {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: var(--accent-fg);
+    font-weight: 600;
+  }
+
+  .btn-active {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: var(--accent-fg);
+    font-weight: 600;
+  }
+
+  .btn-danger {
+    border-color: var(--err);
+    color: var(--err);
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    button { transition: none; }
+  }
+
+  header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding-bottom: 12px;
+    border-bottom: 1px solid var(--border);
+  }
+
+  .title-wrap {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+
+  h1 {
+    margin: 0;
+    font-size: 16px;
+    font-weight: 600;
+  }
+
+  .status-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--muted);
+  }
+
+  .dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--muted);
+    display: inline-block;
+  }
+
+  .dot.online { background: var(--ok); }
+  .dot.offline { background: var(--warn); }
+
+  main {
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+    margin-top: 16px;
+  }
+
+  section {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 12px;
+  }
+
+  h2 {
+    margin: 0 0 10px 0;
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text);
+  }
+
+  .notice {
+    padding: 10px 12px;
+    border-radius: var(--radius);
+    border: 1px solid var(--border);
+    background: var(--surface);
+  }
+
+  .notice.error {
+    border-color: var(--err);
+    background: var(--err-bg);
+    color: var(--err);
+  }
+
+  .kv {
+    display: grid;
+    grid-template-columns: 112px 1fr;
+    gap: 6px 10px;
+    align-items: center;
+  }
+
+  .kv dt {
+    color: var(--muted);
+    font-size: 12px;
+  }
+
+  .kv dd {
+    margin: 0;
+    font-family: var(--font-mono);
+    font-size: 12px;
+    word-break: break-all;
+  }
+
+  .row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: center;
+  }
+
+  .segmented {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 6px;
+  }
+
+  .pair-box {
+    margin-top: 10px;
+    padding: 10px;
+    background: var(--code-bg);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+
+  .pair-code {
+    font-family: var(--font-mono);
+    font-size: 18px;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+  }
+
+  .muted {
+    color: var(--muted);
+    font-size: 12px;
+  }
+
+  .code-inline {
+    font-family: var(--font-mono);
+    font-size: 12px;
+    background: var(--code-bg);
+    padding: 2px 6px;
+    border-radius: 4px;
+  }
+
+  .chk-list {
+    list-style: none;
+    margin: 10px 0 0 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .chk-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 8px 10px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+  }
+
+  .chk-meta {
+    min-width: 0;
+  }
+
+  .chk-path {
+    font-family: var(--font-mono);
+    font-size: 12px;
+    font-weight: 600;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .chk-sub {
+    color: var(--muted);
+    font-size: 11px;
+  }
+
+  .toast {
+    min-height: 20px;
+    font-size: 12px;
+    color: var(--muted);
+  }
+
+  .toast.error {
+    color: var(--err);
+  }
+
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+  <header>
+    <div class="title-wrap">
+      <h1>PC-MCP Control</h1>
+      <span class="status-pill" id="statusPill">
+        <span class="dot" id="statusDot" aria-hidden="true"></span>
+        <span id="statusText">Loading...</span>
+      </span>
+    </div>
+    <button type="button" id="refreshBtn">Refresh</button>
+  </header>
+
+  <main>
+    <div class="notice" id="loadingBox">Connecting to pc-mcp control plane...</div>
+    <div class="notice error" id="errorBox" hidden role="alert"></div>
+
+    <div class="notice" id="offlineBox" hidden>
+      <div><strong>Daemon is offline.</strong> Start it in Windows Terminal to enable live tunnel and OAuth controls:</div>
+      <div class="row" style="margin-top:8px;">
+        <span class="code-inline" id="startCmd">pc up --tunnel tailscale</span>
+        <button type="button" id="copyStartBtn">Copy Command</button>
+      </div>
+    </div>
+
+    <section id="daemonSection" hidden>
+      <h2>Daemon and Endpoints</h2>
+      <dl class="kv">
+        <dt>MCP Local</dt>
+        <dd id="mcpLocal">-</dd>
+        <dt>Public HTTPS</dt>
+        <dd>
+          <span id="publicUrl">Not active</span>
+          <button type="button" id="copyPublicBtn" hidden style="margin-left:8px;min-height:28px;padding:2px 8px;">Copy URL</button>
+        </dd>
+        <dt>Profile</dt>
+        <dd id="profileVal">-</dd>
+        <dt>Workspaces</dt>
+        <dd id="workspacesVal">-</dd>
+      </dl>
+      <div class="row" style="margin-top:12px;">
+        <button type="button" id="writesBtn">Pause Writes</button>
+        <button type="button" id="pairBtn" class="btn-primary">Issue Pairing Code</button>
+      </div>
+      <div class="pair-box" id="pairBox" hidden>
+        <div>
+          <div class="pair-code" id="pairCode">----</div>
+          <div class="muted" id="pairMeta">Valid for 2 minutes</div>
+        </div>
+        <button type="button" id="copyPairBtn">Copy Code</button>
+      </div>
+    </section>
+
+    <section id="tunnelSection" hidden>
+      <h2>Tailscale Exposure</h2>
+      <p class="muted" style="margin:0 0 8px 0;" id="tunnelStatusText">-</p>
+      <div class="segmented" role="group" aria-label="Tailscale tunnel mode">
+        <button type="button" id="modeOffBtn">Local Only</button>
+        <button type="button" id="modeServeBtn">Serve (Tailnet)</button>
+        <button type="button" id="modeFunnelBtn">Funnel (Public)</button>
+      </div>
+    </section>
+
+    <section id="checkpointsSection">
+      <div class="row" style="justify-content:space-between;margin-bottom:6px;">
+        <h2 style="margin:0;">File Checkpoints</h2>
+        <button type="button" id="undoLatestBtn">Undo Latest</button>
+      </div>
+      <div class="muted" id="chkEmpty">No file checkpoints recorded yet.</div>
+      <ul class="chk-list" id="chkList"></ul>
+    </section>
+
+    <div class="toast" id="toast" role="status" aria-live="polite"></div>
+  </main>
+
+<script>
+(() => {
+  "use strict";
+
+  let rpcSeq = 1;
+  const pending = new Map();
+  let lastSnap = null;
+  let lastPairingCode = "";
+
+  window.addEventListener("message", (event) => {
+    const msg = event.data;
+    if (!msg || typeof msg !== "object") return;
+    if (msg.id && pending.has(msg.id)) {
+      const entry = pending.get(msg.id);
+      pending.delete(msg.id);
+      if (msg.error) {
+        entry.reject(new Error(msg.error.message || "RPC error"));
+      } else {
+        entry.resolve(msg.result);
+      }
+      return;
+    }
+    if (msg.method === "ui/notifications/host-context-changed" && msg.params) {
+      applyHostContext(msg.params);
+    }
+  });
+
+  function applyHostContext(ctx) {
+    if (!ctx || typeof ctx !== "object") return;
+    if (ctx.theme === "dark" || ctx.theme === "light") {
+      document.documentElement.setAttribute("data-theme", ctx.theme);
+    }
+  }
+
+  function sendRpc(method, params) {
+    const id = rpcSeq++;
+    return new Promise((resolve, reject) => {
+      pending.set(id, { resolve, reject });
+      window.parent.postMessage({ jsonrpc: "2.0", id, method, params: params || {} }, "*");
+    });
+  }
+
+  async function callTool(name, args) {
+    const res = await sendRpc("tools/call", { name, arguments: args || {} });
+    if (res && res.structuredContent) {
+      render(res.structuredContent);
+    }
+    if (res && res.isError) {
+      const text = (res.content && res.content[0] && res.content[0].text) || "Action failed";
+      throw new Error(text);
+    }
+    return res;
+  }
+
+  function setToast(text, isError) {
+    const el = document.getElementById("toast");
+    el.textContent = text || "";
+    el.className = isError ? "toast error" : "toast";
+  }
+
+  async function copyText(val, okLabel) {
+    if (!val) return;
+    try {
+      await navigator.clipboard.writeText(val);
+      setToast(okLabel, false);
+    } catch (_) {
+      setToast("Clipboard copy unavailable in this frame", true);
+    }
+  }
+
+  async function withBusy(btn, busyText, fn) {
+    if (!btn || btn.disabled) return;
+    btn.disabled = true;
+    btn.setAttribute("aria-busy", "true");
+    if (busyText) setToast(busyText, false);
+    try {
+      await fn();
+    } catch (err) {
+      setToast((err && err.message) || "Action failed", true);
+    } finally {
+      btn.disabled = false;
+      btn.removeAttribute("aria-busy");
+    }
+  }
+
+  function render(snap) {
+    if (!snap || typeof snap !== "object") return;
+    lastSnap = snap;
+
+    document.getElementById("loadingBox").hidden = true;
+    document.getElementById("errorBox").hidden = true;
+
+    const running = Boolean(snap.daemon_running);
+    const dot = document.getElementById("statusDot");
+    const statusText = document.getElementById("statusText");
+    dot.className = running ? "dot online" : "dot offline";
+    statusText.textContent = running ? "Online" : "Offline";
+
+    document.getElementById("offlineBox").hidden = running;
+    document.getElementById("daemonSection").hidden = !running;
+    document.getElementById("tunnelSection").hidden = !running;
+
+    if (running && snap.status) {
+      const s = snap.status;
+      document.getElementById("mcpLocal").textContent = "http://" + s.listen_mcp + "/mcp";
+      const pubEl = document.getElementById("publicUrl");
+      const copyPub = document.getElementById("copyPublicBtn");
+      if (s.public_origin) {
+        pubEl.textContent = s.public_origin + "/mcp";
+        copyPub.hidden = false;
+      } else {
+        pubEl.textContent = "Not active";
+        copyPub.hidden = true;
+      }
+      document.getElementById("profileVal").textContent = String(s.profile || "-");
+      const wsList = Array.isArray(s.workspaces) ? s.workspaces : [];
+      document.getElementById("workspacesVal").textContent = wsList.length
+        ? wsList.map((w) => w.alias + " -> " + w.path).join("; ")
+        : "None";
+
+      const writesBtn = document.getElementById("writesBtn");
+      writesBtn.textContent = s.writes_paused ? "Resume Writes" : "Pause Writes";
+      writesBtn.className = s.writes_paused ? "btn-danger" : "";
+
+      document.getElementById("tunnelStatusText").textContent = s.tunnel_status || "Standby";
+      const tStatus = String(s.tunnel_status || "").toLowerCase();
+      const isServe = Boolean(s.tunnel_active) && tStatus.indexOf("serve") >= 0;
+      const isFunnel = Boolean(s.tunnel_active) && !isServe;
+      document.getElementById("modeOffBtn").className = !s.tunnel_active ? "btn-active" : "";
+      document.getElementById("modeServeBtn").className = isServe ? "btn-active" : "";
+      document.getElementById("modeFunnelBtn").className = isFunnel ? "btn-active" : "";
+    }
+
+    if (snap.pairing && snap.pairing.code) {
+      lastPairingCode = snap.pairing.code;
+      document.getElementById("pairCode").textContent = snap.pairing.code;
+      document.getElementById("pairMeta").textContent = snap.pairing.expires_at
+        ? "Expires " + snap.pairing.expires_at
+        : "Valid for 2 minutes";
+      document.getElementById("pairBox").hidden = false;
+    }
+
+    const list = Array.isArray(snap.checkpoints) ? snap.checkpoints : [];
+    const ul = document.getElementById("chkList");
+    const emptyEl = document.getElementById("chkEmpty");
+    const undoBtn = document.getElementById("undoLatestBtn");
+    ul.innerHTML = "";
+    emptyEl.hidden = list.length > 0;
+    undoBtn.disabled = list.length === 0 || !running;
+
+    for (const item of list.slice(0, 15)) {
+      const li = document.createElement("li");
+      li.className = "chk-item";
+
+      const meta = document.createElement("div");
+      meta.className = "chk-meta";
+      const p = document.createElement("div");
+      p.className = "chk-path";
+      p.textContent = item.mount + "/" + item.rel_path;
+      const sub = document.createElement("div");
+      sub.className = "chk-sub";
+      sub.textContent = item.reason + " | " + item.created_at + " | " + item.size_bytes + " B";
+      meta.appendChild(p);
+      meta.appendChild(sub);
+
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.textContent = "Restore";
+      btn.disabled = !running;
+      btn.addEventListener("click", () =>
+        withBusy(btn, "Restoring " + item.rel_path + "...", async () => {
+          await callTool("pc_control_checkpoint", { action: "restore", id: item.id });
+          setToast("Restored " + item.rel_path, false);
+        })
+      );
+
+      li.appendChild(meta);
+      li.appendChild(btn);
+      ul.appendChild(li);
+    }
+  }
+
+  document.getElementById("refreshBtn").addEventListener("click", (e) =>
+    withBusy(e.currentTarget, "Refreshing...", async () => {
+      await callTool("pc_control_status", {});
+      setToast("Status refreshed", false);
+    })
+  );
+
+  document.getElementById("copyStartBtn").addEventListener("click", () =>
+    copyText(document.getElementById("startCmd").textContent, "Copied start command")
+  );
+
+  document.getElementById("copyPublicBtn").addEventListener("click", () =>
+    copyText(document.getElementById("publicUrl").textContent, "Copied public MCP URL")
+  );
+
+  document.getElementById("copyPairBtn").addEventListener("click", () =>
+    copyText(lastPairingCode, "Copied pairing code")
+  );
+
+  document.getElementById("writesBtn").addEventListener("click", (e) =>
+    withBusy(e.currentTarget, "Updating write switch...", async () => {
+      const cur = Boolean(lastSnap && lastSnap.status && lastSnap.status.writes_paused);
+      await callTool("pc_control_writes", { paused: !cur });
+      setToast(!cur ? "Workspace writes paused" : "Workspace writes resumed", false);
+    })
+  );
+
+  document.getElementById("pairBtn").addEventListener("click", (e) =>
+    withBusy(e.currentTarget, "Issuing pairing code...", async () => {
+      await callTool("pc_control_pair", {});
+      setToast("Issued 2-minute pairing code", false);
+    })
+  );
+
+  document.getElementById("modeOffBtn").addEventListener("click", (e) =>
+    withBusy(e.currentTarget, "Disabling tunnel...", async () => {
+      await callTool("pc_control_tunnel", { mode: "off" });
+      setToast("Tunnel disabled (local only)", false);
+    })
+  );
+
+  document.getElementById("modeServeBtn").addEventListener("click", (e) =>
+    withBusy(e.currentTarget, "Starting Tailscale Serve...", async () => {
+      await callTool("pc_control_tunnel", { mode: "serve" });
+      setToast("Tailscale Serve active (tailnet only)", false);
+    })
+  );
+
+  document.getElementById("modeFunnelBtn").addEventListener("click", (e) =>
+    withBusy(e.currentTarget, "Starting Tailscale Funnel...", async () => {
+      await callTool("pc_control_tunnel", { mode: "funnel" });
+      setToast("Tailscale Funnel active (public HTTPS)", false);
+    })
+  );
+
+  document.getElementById("undoLatestBtn").addEventListener("click", (e) =>
+    withBusy(e.currentTarget, "Undoing latest checkpoint...", async () => {
+      await callTool("pc_control_checkpoint", { action: "undo_latest" });
+      setToast("Restored latest checkpoint", false);
+    })
+  );
+
+  (async () => {
+    try {
+      const initRes = await sendRpc("ui/initialize", {
+        protocolVersion: "2026-01-26",
+        appInfo: { name: "PC-MCP Control", version: "1.3.0" },
+        appCapabilities: {},
+      });
+      if (initRes && initRes.hostContext) applyHostContext(initRes.hostContext);
+      window.parent.postMessage({ jsonrpc: "2.0", method: "ui/notifications/initialized", params: {} }, "*");
+      await callTool("pc_control_status", {});
+    } catch (err) {
+      document.getElementById("loadingBox").hidden = true;
+      const box = document.getElementById("errorBox");
+      box.textContent = (err && err.message) || "Failed to initialize control panel";
+      box.hidden = false;
+    }
+  })();
+})();
+</script>
+</body>
+</html>

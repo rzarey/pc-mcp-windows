@@ -484,4 +484,60 @@ mod tests {
         let err = mgr.read_snapshot("../etc/passwd").unwrap_err();
         assert!(matches!(err, PcError::InvalidInput(_)));
     }
+
+    #[test]
+    fn workspace_engine_undo_latest_unwinds_multiple_edits() {
+        let dir = TempDir::new().unwrap();
+        let ws_dir = dir.path().join("repo");
+        fs::create_dir_all(&ws_dir).unwrap();
+        fs::write(ws_dir.join("a.txt"), "orig-a\n").unwrap();
+        fs::write(ws_dir.join("b.txt"), "orig-b\n").unwrap();
+
+        let cfg = pc_core::PcConfig {
+            data_dir: dir.path().join("data"),
+            workspaces: vec![pc_core::WorkspaceMount {
+                alias: "repo".to_string(),
+                path: ws_dir.clone(),
+                mode: pc_core::MountMode::ReadWrite,
+            }],
+            ..Default::default()
+        };
+        let store = std::sync::Arc::new(pc_core::StateStore::open_in_memory().unwrap());
+        let state = std::sync::Arc::new(pc_core::PcState::new(
+            cfg,
+            store,
+            std::sync::Arc::new(pc_core::AuditLogger::noop()),
+        ));
+        let engine = crate::WorkspaceEngine::new(state).unwrap();
+
+        engine
+            .fs_write(crate::WriteFileRequest {
+                workspace: "repo".to_string(),
+                path: "a.txt".to_string(),
+                content: "edited-a\n".to_string(),
+                create_dirs: true,
+            })
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        engine
+            .fs_write(crate::WriteFileRequest {
+                workspace: "repo".to_string(),
+                path: "b.txt".to_string(),
+                content: "edited-b\n".to_string(),
+                create_dirs: true,
+            })
+            .unwrap();
+
+        let first_undo = engine.checkpoint_undo_latest().unwrap();
+        assert_eq!(first_undo.rel_path, "b.txt");
+        assert_eq!(fs::read_to_string(ws_dir.join("b.txt")).unwrap(), "orig-b\n");
+        assert_eq!(fs::read_to_string(ws_dir.join("a.txt")).unwrap(), "edited-a\n");
+
+        let second_undo = engine.checkpoint_undo_latest().unwrap();
+        assert_eq!(second_undo.rel_path, "a.txt");
+        assert_eq!(fs::read_to_string(ws_dir.join("a.txt")).unwrap(), "orig-a\n");
+
+        let third_undo = engine.checkpoint_undo_latest();
+        assert!(matches!(third_undo, Err(PcError::NotFound(_))));
+    }
 }

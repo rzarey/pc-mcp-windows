@@ -48,6 +48,7 @@ pub enum KeyAction {
     TogglePauseWrites,
     ToggleComputerKillSwitch,
     ToggleTunnel,
+    UndoLatestCheckpoint,
     IssuePairingCode,
     RevokeAllSessions,
     Refresh,
@@ -73,6 +74,7 @@ impl KeyAction {
             b'p' | b'P' => Some(Self::TogglePauseWrites),
             b'k' | b'K' => Some(Self::ToggleComputerKillSwitch),
             b't' | b'T' => Some(Self::ToggleTunnel),
+            b'u' | b'U' => Some(Self::UndoLatestCheckpoint),
             b'c' | b'C' => Some(Self::IssuePairingCode),
             b'r' | b'R' => Some(Self::RevokeAllSessions),
             b'f' | b'F' => Some(Self::Refresh),
@@ -502,6 +504,7 @@ pub fn parse_slash_command(raw: &str) -> Option<SlashCommand> {
         "pause" | "p" => SlashCommand::Action(KeyAction::TogglePauseWrites),
         "kill" | "k" => SlashCommand::Action(KeyAction::ToggleComputerKillSwitch),
         "tunnel" | "t" => SlashCommand::Action(KeyAction::ToggleTunnel),
+        "undo" | "u" => SlashCommand::Action(KeyAction::UndoLatestCheckpoint),
         "revoke" | "r" => SlashCommand::Action(KeyAction::RevokeAllSessions),
         "verbose" | "v" => SlashCommand::Action(KeyAction::ToggleVerboseAll),
         "clear" | "x" => SlashCommand::Action(KeyAction::ClearLogs),
@@ -785,6 +788,20 @@ pub fn run_tui_embedded(
                         }
                         Err(err) => {
                             view.last_error = Some(format!("Toggle tunnel failed: {err}"));
+                        }
+                    },
+                    KeyAction::UndoLatestCheckpoint => match client.undo_checkpoint(None) {
+                        Ok(receipt) => {
+                            view.last_error = None;
+                            view.last_message = Some(format!(
+                                "Undid latest change: restored {}/{} ({})",
+                                receipt.mount, receipt.rel_path, receipt.restored_checkpoint_id
+                            ));
+                            refresh_all(&client, &mut view);
+                            last_refresh = Instant::now();
+                        }
+                        Err(err) => {
+                            view.last_error = Some(format!("Undo checkpoint failed: {err}"));
                         }
                     },
                     KeyAction::IssuePairingCode => {
@@ -1422,7 +1439,7 @@ pub fn render_dashboard_with_hitmap(view: &DashboardView) -> RenderedFrame {
         &mut out,
         &mut row,
         &format!(
-            "  {DIM}? shortcuts  [/] command  [Tab/1-9] connector  [c] pair  [i] info  [v] verbose  [x] clear  [q] quit{RESET}"
+            "  {DIM}? shortcuts  [/] command  [Tab/1-9] connector  [c] pair  [u] undo  [i] info  [v] verbose  [q] quit{RESET}"
         ),
     );
 

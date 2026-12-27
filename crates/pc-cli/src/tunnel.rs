@@ -18,13 +18,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::CliResult;
 
-/// Supported HTTPS tunnel providers (Tailscale Funnel or local-only).
+/// Supported HTTPS tunnel providers (Tailscale Funnel, Tailscale Serve, or local-only).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TunnelProvider {
     /// Auto-start Tailscale Funnel when `tailscale` is available.
     Auto,
     /// Explicitly require Tailscale Funnel (`tailscale funnel --bg <port>`).
     Tailscale,
+    /// Private Tailscale Serve (`tailscale serve --bg <port>`, tailnet-only HTTPS).
+    TailscaleServe,
     /// Local loopback only (no public tunnel).
     None,
 }
@@ -33,10 +35,11 @@ impl TunnelProvider {
     pub fn parse_str(value: &str) -> CliResult<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
             "auto" => Ok(Self::Auto),
-            "tailscale" | "ts" => Ok(Self::Tailscale),
+            "tailscale" | "ts" | "funnel" => Ok(Self::Tailscale),
+            "tailscale-serve" | "serve" | "ts-serve" => Ok(Self::TailscaleServe),
             "none" | "off" | "local" => Ok(Self::None),
             _ => Err(format!(
-                "invalid --tunnel value '{value}'; expected one of: auto, tailscale, none"
+                "invalid --tunnel value '{value}'; expected one of: auto, tailscale, tailscale-serve, none"
             )),
         }
     }
@@ -71,6 +74,7 @@ pub struct TunnelVerification {
 struct TunnelRuntime {
     tailscale_bin: Option<PathBuf>,
     running: bool,
+    active_mode: Option<TunnelProvider>,
     last_status: String,
     last_mcp_port: u16,
 }
@@ -108,16 +112,33 @@ impl TunnelController {
             runtime: Mutex::new(TunnelRuntime {
                 tailscale_bin: detected.tailscale_bin,
                 running: false,
+                active_mode: None,
                 last_status,
                 last_mcp_port,
             }),
         }
     }
 
-    /// Starts Tailscale Funnel for `mcp_port` (never exposes `listen_admin`).
+    /// Starts Tailscale Funnel or private Tailscale Serve for `mcp_port` (never exposes `listen_admin`).
     pub fn start(&self, provider: TunnelProvider, mcp_port: u16) -> CliResult<String> {
         if provider == TunnelProvider::None {
+            self.stop_sync();
             return Ok("Local loopback only (--tunnel none)".to_string());
+        }
+
+        let target_mode = match provider {
+            TunnelProvider::TailscaleServe => TunnelProvider::TailscaleServe,
+            TunnelProvider::Auto | TunnelProvider::Tailscale => TunnelProvider::Tailscale,
+            TunnelProvider::None => unreachable!(),
+        };
+
+        // Tear down any active tunnel of a different mode before switching.
+        let needs_stop = {
+            let guard = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+            guard.running && guard.active_mode != Some(target_mode)
+        };
+        if needs_stop {
+            self.stop_sync();
         }
 
         let detected = detect_providers();
@@ -126,19 +147,28 @@ impl TunnelController {
                 .to_string()
         })?;
 
+        let subcmd = match target_mode {
+            TunnelProvider::TailscaleServe => "serve",
+            _ => "funnel",
+        };
+        let label = match target_mode {
+            TunnelProvider::TailscaleServe => "Tailscale Serve (private tailnet)",
+            _ => "Tailscale Funnel",
+        };
+
         let port_str = mcp_port.to_string();
         let output = Command::new(&bin)
-            .args(["funnel", "--bg", &port_str])
+            .args([subcmd, "--bg", &port_str])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .output()
-            .map_err(|err| format!("failed to run `tailscale funnel --bg {mcp_port}`: {err}"))?;
+            .map_err(|err| format!("failed to run `tailscale {subcmd} --bg {mcp_port}`: {err}"))?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             return Err(format!(
-                "tailscale funnel failed (status {}): {}",
+                "tailscale {subcmd} failed (status {}): {}",
                 output.status,
                 stderr.trim()
             ));
@@ -161,50 +191,85 @@ impl TunnelController {
             .clone()
             .unwrap_or_else(|| "https://<node>.ts.net".to_string());
 
-        let status_msg = format!("active ({origin_display})");
+        let status_msg = format!("{subcmd} active ({origin_display})");
         {
             let mut guard = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
             guard.tailscale_bin = Some(bin);
             guard.running = true;
+            guard.active_mode = Some(target_mode);
             guard.last_status = status_msg.clone();
             guard.last_mcp_port = mcp_port;
         }
 
-        pc_info!("started Tailscale Funnel: port={mcp_port} origin={origin_display}");
-        Ok(format!("Tailscale Funnel active -> {origin_display}"))
+        pc_info!("started {label}: port={mcp_port} origin={origin_display}");
+        Ok(format!("{label} active -> {origin_display}"))
     }
 
-    /// Synchronously closes Tailscale Funnel (`tailscale funnel --https=443 off`).
+    /// Synchronously closes the active Tailscale Funnel or Serve route.
     /// Safe to call multiple times (idempotent) and used on `Ctrl+C`, `q`, and `Drop`.
     pub fn stop_sync(&self) {
-        let bin = {
+        let (bin, mode) = {
             let mut guard = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
             if !guard.running {
                 return;
             }
+            let prev_mode = guard.active_mode;
             guard.running = false;
+            guard.active_mode = None;
             guard.last_status = "stopped (press [t] to start Tailscale Funnel)".to_string();
-            guard.tailscale_bin.clone()
+            (guard.tailscale_bin.clone(), prev_mode)
+        };
+
+        let subcmd = match mode {
+            Some(TunnelProvider::TailscaleServe) => "serve",
+            _ => "funnel",
         };
 
         if let Some(bin) = bin {
             match Command::new(&bin)
-                .args(["funnel", "--https=443", "off"])
+                .args([subcmd, "--https=443", "off"])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .status()
             {
                 Ok(status) if status.success() => {
-                    pc_info!("closed Tailscale Funnel cleanly on shutdown");
+                    pc_info!("closed Tailscale {subcmd} cleanly on shutdown");
                 }
                 Ok(status) => {
-                    pc_warn!("tailscale funnel --https=443 off exited non-zero: {status}");
+                    pc_warn!("tailscale {subcmd} --https=443 off exited non-zero: {status}");
                 }
                 Err(err) => {
-                    pc_warn!("failed to invoke tailscale funnel --https=443 off: {err}");
+                    pc_warn!("failed to invoke tailscale {subcmd} --https=443 off: {err}");
                 }
             }
+        }
+    }
+
+    /// Switches tunnel mode explicitly (`funnel`, `serve`, or `off`) from Admin IPC or MCP panel.
+    pub fn set_mode(&self, mode: &str, mcp_port: u16) -> CliResult<(bool, String)> {
+        let port = if mcp_port > 0 {
+            mcp_port
+        } else {
+            self.runtime.lock().unwrap_or_else(|e| e.into_inner()).last_mcp_port
+        };
+        match mode.trim().to_ascii_lowercase().as_str() {
+            "off" | "none" | "local" => {
+                self.stop_sync();
+                let snap = self.snapshot();
+                Ok((snap.running, snap.status))
+            }
+            "serve" | "tailscale-serve" => {
+                let msg = self.start(TunnelProvider::TailscaleServe, port)?;
+                Ok((true, msg))
+            }
+            "funnel" | "tailscale" => {
+                let msg = self.start(TunnelProvider::Tailscale, port)?;
+                Ok((true, msg))
+            }
+            other => Err(format!(
+                "invalid tunnel mode '{other}'; expected funnel, serve, or off"
+            )),
         }
     }
 
@@ -238,10 +303,10 @@ impl TunnelController {
         let available = guard.tailscale_bin.is_some() || find_in_path("tailscale").is_some();
         TunnelSnapshot {
             running: guard.running,
-            provider: if guard.running {
-                Some("tailscale".to_string())
-            } else {
-                None
+            provider: match (guard.running, guard.active_mode) {
+                (true, Some(TunnelProvider::TailscaleServe)) => Some("tailscale-serve".to_string()),
+                (true, _) => Some("tailscale".to_string()),
+                (false, _) => None,
             },
             status: guard.last_status.clone(),
             available,
@@ -269,6 +334,10 @@ pub fn guide_instructions(provider: TunnelProvider, mcp_port: u16, admin_port: u
     match provider {
         TunnelProvider::None => format!(
             "Tunnel disabled (--tunnel none). Local MCP listens on http://127.0.0.1:{mcp_port}."
+        ),
+        TunnelProvider::TailscaleServe => format!(
+            "Tailscale Serve (private tailnet HTTPS, exposes ONLY MCP port {mcp_port}, never admin port {admin_port}):\n  \
+             Run `pc up --tunnel tailscale-serve` to expose MCP privately inside your tailnet."
         ),
         TunnelProvider::Auto | TunnelProvider::Tailscale => {
             #[cfg(windows)]
@@ -600,6 +669,14 @@ mod tests {
         assert_eq!(
             TunnelProvider::parse_str("tailscale"),
             Ok(TunnelProvider::Tailscale)
+        );
+        assert_eq!(
+            TunnelProvider::parse_str("tailscale-serve"),
+            Ok(TunnelProvider::TailscaleServe)
+        );
+        assert_eq!(
+            TunnelProvider::parse_str("serve"),
+            Ok(TunnelProvider::TailscaleServe)
         );
         assert_eq!(TunnelProvider::parse_str("none"), Ok(TunnelProvider::None));
         assert!(TunnelProvider::parse_str("cloudflared").is_err());

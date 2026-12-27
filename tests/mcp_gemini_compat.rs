@@ -442,7 +442,7 @@ fn v050_enable_desktop_and_enable_all_tools_gating() {
         "enable_desktop=true + ComputerScope::Act at Elevated must expose 23 tools total"
     );
 
-    // 4. enable_all_tools == true adds fs_patch and exec_run (18 total without desktop)
+    // 4. enable_all_tools == true adds fs_patch, checkpoint, exec_run, workspace_diagnostics (20 total without desktop)
     let harness_all = TestHarness::with_options(HarnessOptions {
         profile: SecurityProfile::Elevated,
         computer_scope: ComputerScope::Disabled,
@@ -466,15 +466,17 @@ fn v050_enable_desktop_and_enable_all_tools_gating() {
         .collect();
     assert_eq!(
         tools_all.len(),
-        18,
-        "enable_all_tools=true without desktop must expose 18 tools, got {}: {:?}",
+        20,
+        "enable_all_tools=true without desktop must expose 20 tools, got {}: {:?}",
         tools_all.len(),
         names_all
     );
     assert!(names_all.contains("fs_patch"));
+    assert!(names_all.contains("checkpoint"));
     assert!(names_all.contains("exec_run"));
+    assert!(names_all.contains("workspace_diagnostics"));
 
-    // 5. enable_all_tools == true + enable_desktop == true + Act -> 25 tools total
+    // 5. enable_all_tools == true + enable_desktop == true + Act -> 27 tools total
     let harness_all_desktop = TestHarness::with_options(HarnessOptions {
         profile: SecurityProfile::Elevated,
         computer_scope: ComputerScope::Act,
@@ -499,11 +501,13 @@ fn v050_enable_desktop_and_enable_all_tools_gating() {
         .collect();
     assert_eq!(
         tools_all_desktop.len(),
-        25,
-        "enable_all_tools=true + enable_desktop=true + Act must expose 25 tools, got {}: {:?}",
+        27,
+        "enable_all_tools=true + enable_desktop=true + Act must expose 27 tools, got {}: {:?}",
         tools_all_desktop.len(),
         names_all_desktop
     );
     assert!(names_all_desktop.contains("fs_patch"));
+    assert!(names_all_desktop.contains("checkpoint"));
     assert!(names_all_desktop.contains("exec_run"));
+    assert!(names_all_desktop.contains("workspace_diagnostics"));
 }

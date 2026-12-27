@@ -80,11 +80,13 @@ pub(crate) fn tool_title(name: &str) -> &'static str {
         "fs_move" => "Move or Rename File",
         "fs_delete" => "Delete File",
         "fs_patch" => "Apply Patch",
+        "checkpoint" => "Workspace Checkpoints",
         "shell_run" => "Run Shell Command",
         "python_run" => "Run Python",
         "git" => "Git",
         "exec_manage" => "Manage Background Sessions",
         "exec_run" => "Run Executable",
+        "workspace_diagnostics" => "Workspace Diagnostics",
         "desktop_list_windows" => "List Desktop Windows",
         "desktop_observe" => "Observe Desktop",
         "desktop_wait_and_verify" => "Wait and Verify Desktop",
@@ -106,7 +108,7 @@ pub struct ToolSpec {
 /// Builds the active list of tool specifications for the given feature flags.
 #[must_use]
 pub fn build_tool_specs(enable_desktop: bool, enable_all_tools: bool) -> Vec<ToolSpec> {
-    let mut specs = Vec::with_capacity(26);
+    let mut specs = Vec::with_capacity(28);
     specs.extend(fs_read::specs());
     specs.extend(fs_write::specs(enable_all_tools));
     specs.extend(exec::specs(enable_all_tools));
@@ -320,7 +322,7 @@ mod tests {
         assert!(observe_flag_names.contains(&"desktop_wait_and_verify"));
         assert!(!observe_flag_names.contains(&"desktop_click"));
 
-        // All 25 active tools visible when Elevated + Act + enable_desktop + enable_all_tools.
+        // All 27 active tools visible when Elevated + Act + enable_desktop + enable_all_tools.
         let full: Value = serde_json::from_slice(&cache.get(
             SecurityProfile::Elevated,
             ComputerScope::Act,
@@ -335,18 +337,20 @@ mod tests {
             .filter_map(|t| t["name"].as_str())
             .collect();
 
-        assert_eq!(full_names.len(), 25);
-        assert!(!full_names.contains(&"checkpoint"));
+        assert_eq!(full_names.len(), 27);
+        assert!(full_names.contains(&"checkpoint"));
+        assert!(full_names.contains(&"workspace_diagnostics"));
         assert!(full_names.contains(&"desktop_click"));
         assert!(full_names.contains(&"desktop_window_manage"));
     }
 
     #[test]
-    fn tool_policy_covers_all_25_tools_and_excludes_checkpoint() {
+    fn tool_policy_covers_all_27_tools_including_checkpoint_and_diagnostics() {
         let all = build_tool_specs(true, true);
-        assert_eq!(all.len(), 25);
+        assert_eq!(all.len(), 27);
 
-        assert!(tool_policy("checkpoint").is_none());
+        assert!(tool_policy("checkpoint").is_some_and(|p| p.requires_all_tools));
+        assert!(tool_policy("workspace_diagnostics").is_some_and(|p| p.requires_all_tools));
         assert!(tool_policy("checkpoint_list").is_none());
         assert!(tool_policy("checkpoint_diff").is_none());
         assert!(tool_policy("checkpoint_restore").is_none());

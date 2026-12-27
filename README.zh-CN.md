@@ -4,7 +4,7 @@
 
 `pc-mcp` 是一个基于 Rust 的零运行时 MCP（Model Context Protocol）本地桥接服务，原生支持 Windows 11（`x86_64-pc-windows-msvc`）与 Linux。它通过 `stdio` 或 HTTPS（Tailscale Funnel + OAuth 2.1）将 Google Gemini Apps、Antigravity IDE、Gemini CLI、ChatGPT Custom MCP、Codex 与 Claude 连接到你的本地电脑。
 
-Windows 独立便携版（`pc.exe`）使用静态 CRT（`+crt-static`）构建，体积为 1.84 MB，不依赖 `tokio`、`hyper`、`axum`、`tower` 或 `tracing`，仅链接 Windows 系统自带 DLL。所有 `unsafe` 系统调用均隔离在 `pc-mcp-metal` 中，其余 7 个 crate 均强制开启 `#![forbid(unsafe_code)]`。
+Windows 独立便携版（`pc.exe`）使用静态 CRT（`+crt-static`）构建，体积为 1.99 MB，不依赖 `tokio`、`hyper`、`axum`、`tower` 或 `tracing`，仅链接 Windows 系统自带 DLL。所有 `unsafe` 系统调用均隔离在 `pc-mcp-metal` 中，其余 7 个 crate 均强制开启 `#![forbid(unsafe_code)]`。
 
 ## 项目用途
 
@@ -12,8 +12,9 @@ Windows 独立便携版（`pc.exe`）使用静态 CRT（`+crt-static`）构建�
 
 - 通过 `WorkspaceJail` 将文件操作限制在挂载目录内，拦截路径穿越（`..`）、符号链接、NTFS 目录联接（Junction）、`nlink > 1` 的硬链接、备用数据流（`::$DATA`）、末尾点号或空格以及 DOS 保留设备名。
 - 通过 `SecretGuard` 禁止访问 `.env`、SSH 密钥以及 Windows/Linux 浏览器凭据目录，并在日志与命令输出中自动脱敏。
-- 同时支持本地 `stdio` 传输（无需守护进程或隧道）和远程 Streamable HTTP（OAuth 2.1、PKCE S256、动态客户端注册 DCR、2 分钟 Crockford 配对码、Fail2Ban 与 Tailscale Funnel HTTPS）。
-- 内置实时 ANSI 终端面板（`pc tui`），按客户端标签页（`Gemini`、`ChatGPT`、`Codex`、`Claude`、`OAuth`）查看调用记录，支持展开参数和输出、一键暂停写入（`[p]`）与吊销会话（`[r]`）。
+- 支持本地 `stdio` 传输（无需守护进程或隧道）、私有 Tailnet HTTPS（`--tunnel tailscale-serve`）以及公网 Streamable HTTP（OAuth 2.1、PKCE S256、动态客户端注册 DCR、2 分钟 Crockford 配对码、Fail2Ban 与 Tailscale Funnel `--tunnel tailscale`）。
+- 内置实时 ANSI 终端面板（`pc tui`），按客户端标签页（`Gemini`、`ChatGPT`、`Codex`、`Claude`、`OAuth`）查看调用记录，支持展开参数和输出、一键暂停写入（`[p]`）、一键撤销最近文件快照（`[u]` / `/undo`）与吊销会话（`[r]`）。
+- 附带官方 Antigravity Desktop 插件（[`plugins/pc-mcp`](plugins/pc-mcp)），由纯 Rust 的 `pc panel` MCP App UI（`ui://pc-mcp/control-panel.html`）驱动，可在桌面端直接管理守护进程状态、Tailscale Serve/Funnel 切换、配对码、写入暂停与文件快照回滚。
 
 ## 工作原理
 
@@ -100,7 +101,8 @@ Cargo 工作区（`edition = "2024"`，`rust-version = "1.85"`）包含 8 个 cr
 | [`crates/pc-exec`](crates/pc-exec) | `pc-mcp-exec` | 禁止 | 命令执行（Windows 使用 `powershell`，Linux 使用 `sh`）、`WarmPythonWorker`、加固 `git` 封装、输出脱敏与进程树清理（`taskkill /T /F` / `killpg`）。 |
 | [`crates/pc-computer`](crates/pc-computer) | `pc-mcp-computer` | 禁止 | 桌面操控模块（Linux 下可通过 `--enable-desktop` 启用；Windows v1 通过 `WindowsComputerUseUnavailable` 保持默认关闭）。 |
 | [`crates/pc-mcp`](crates/pc-mcp) | `pc-mcp-server` | 禁止 | MCP JSON-RPC 路由（`2026-07-28` 与 `2025-11-25`）、`stdio` 与 Streamable HTTP 传输（`/mcp`、`/mcp/ro`、`/healthz`、`/oauth/*`）以及分平台工具定义。 |
-| [`crates/pc-cli`](crates/pc-cli) | `pc-mcp` (`pc.exe`) | 禁止 | 命令行入口、`up` 守护进程、本地回环管理接口（`127.0.0.1:43872`）、ANSI TUI、Tailscale Funnel 控制器、`doctor` 诊断与 Linux `systemd` 生成器。 |
+| [`crates/pc-cli`](crates/pc-cli) | `pc-mcp` (`pc.exe`) | 禁止 | 命令行入口、`up` 守护进程、`panel` MCP App UI 服务、本地回环管理接口（`127.0.0.1:43872`）、ANSI TUI、Tailscale Serve/Funnel 控制器、`doctor` 诊断与 Linux `systemd` 生成器。 |
+| [`plugins/pc-mcp`](plugins/pc-mcp) | Antigravity 插件 | N/A | 官方 Antigravity Desktop 插件包（`plugin.json`、`mcp_config.json`、`assets/logo.svg`），通过 `pc.exe panel` 启动 `PC-MCP Control` 控制面板。 |
 | [`tests/`](tests) | `pc-integration-tests` | 禁止 | 集成测试：`security_jail`（NTFS Junction、硬链接、ADS、末尾点号）、`oauth_security`、`computer_guard`、`mcp_gemini_compat` 与 `bench_tools`。 |
 | [`scripts/`](scripts) | N/A | N/A | 环境检查、安装与打包脚本：[`setup-windows-env.ps1`](scripts/setup-windows-env.ps1)、[`install.ps1`](scripts/install.ps1)、[`package-windows.ps1`](scripts/package-windows.ps1) 与 [`install.sh`](scripts/install.sh)。 |
 
@@ -110,7 +112,11 @@ Cargo 工作区（`edition = "2024"`，`rust-version = "1.85"`）包含 8 个 cr
 | :--- | :--- |
 | 文件系统（只读） | `workspace_info`, `fs_list`, `fs_read`, `fs_read_batch`, `fs_outline`, `fs_search`, `fs_glob` |
 | 文件系统（写入） | `fs_edit`, `fs_write`, `fs_replace_batch`, `fs_move`, `fs_delete` |
-| 命令执行与 Git | `shell_run`, `python_run`, `git`, `exec_manage` |
+| 命令执行与 Git | `shell_run`, `python_run`, `git`, `exec_manage`（支持带行数与过滤条件的 `tail`） |
+
+可选扩展工具（`--enable-all-tools`）：
+- `checkpoint`（`list`、`diff`、`restore`、`undo_latest`）：查看并回滚 `<data_dir>/checkpoints/` 中自动保存的写入前文件快照。
+- `workspace_diagnostics`：在工作区内运行受限编译或语法检查（`auto`、`cargo`、`tsc`、`python`），返回结构化错误与警告统计。
 
 安全策略（`--profile`）：
 - `ro`：仅允许只读文件工具与只读 `git` 子命令（或直接连接 `/mcp/ro`）。
@@ -138,7 +144,7 @@ Cargo 工作区（`edition = "2024"`，`rust-version = "1.85"`）包含 8 个 cr
    powershell -NoProfile -ExecutionPolicy Bypass -File scripts\setup-windows-env.ps1 -CheckOnly
    ```
    去掉 `-CheckOnly` 可通过 `winget` 自动安装缺失组件。
-3. 构建并安装到 `%LOCALAPPDATA%\pc\bin\pc.exe`，写入用户 `PATH`、生成 `%APPDATA%\pc\config.toml`，并自动备份后注册到 Antigravity IDE（`%USERPROFILE%\.gemini\config\mcp_config.json`）：
+3. 构建并安装到 `%LOCALAPPDATA%\pc\bin\pc.exe`，写入用户 `PATH`、生成 `%APPDATA%\pc\config.toml`，自动备份后注册到 `%USERPROFILE%\.gemini\config\mcp_config.json`，并将官方插件安装到 `%USERPROFILE%\.gemini\config\plugins\pc-mcp`：
    ```powershell
    powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install.ps1 -ConfigureAntigravity
    ```
@@ -161,9 +167,9 @@ pc install-service
 
 ## 使用方式
 
-### 本地客户端（`stdio`，无需 Tailscale）
+### 本地客户端（`stdio` 与 Antigravity Desktop 插件，无需 Tailscale）
 
-- Antigravity IDE：执行 `scripts\install.ps1 -ConfigureAntigravity` 后重启 IDE，会自动以 `pc.exe stdio` 启动服务。
+- Antigravity IDE / Desktop：执行 `scripts\install.ps1 -ConfigureAntigravity` 后重启应用，自动以 `pc.exe stdio` 启动工作区工具，并加载 **PC-MCP Control** 插件（`pc.exe panel`）进行面板控制。
 - Gemini CLI：
   ```powershell
   gemini mcp add pc-mcp "$env:LOCALAPPDATA\pc\bin\pc.exe" stdio
@@ -183,8 +189,11 @@ pc install-service
 
 ```powershell
 pc up --tunnel none                               # 启动本地 HTTP 守护进程与交互式 TUI
+pc up --tunnel tailscale-serve                    # 私有 Tailnet HTTPS（Serve）
+pc up --tunnel tailscale                          # 公网 HTTPS（Funnel），供 Gemini Web 使用
 pc up --tunnel none --workspace "repo=D:\WORK:rw" # 挂载指定目录
 pc up --no-tui --tunnel none                      # 无界面后台模式运行
+pc panel                                          # 通过 stdio 运行 Antigravity MCP App UI 控制面板
 pc tui                                            # 附加 TUI 到运行中的守护进程
 pc status                                         # 查看端口、策略与工作区状态
 pc pair                                           # 生成 2 分钟配对码
@@ -198,7 +207,7 @@ pc stop                                           # 优雅停止守护进程
 - 点击行、`[Enter]` 或 `[Space]`：展开或折叠工具参数与输出。
 - `[v]`：切换详细模式；`[x]`：清空日志视图。
 - `[c]`：生成 2 分钟 OAuth 配对码。
-- `[p]`：暂停或恢复写入操作；`[k]`：切换桌面控制开关。
+- `[p]`：暂停或恢复写入操作；`[u]` 或 `/undo`：撤销最近一次文件快照；`[k]`：切换桌面控制开关。
 - `[i]` / `[?]`：查看端点信息或快捷键帮助；`[/]`：打开命令输入框。
 - `[t]` / `[r]` / `[q]`：切换 Tailscale Funnel、吊销全部 OAuth 会话或退出。
 
@@ -228,7 +237,7 @@ mode = "rw"
 
 ## 验证
 
-已在 Windows 11（`x86_64-pc-windows-msvc`，`rustc 1.100.1`）完成验证：`cargo clippy --workspace --all-targets -- -D warnings` 退出码为 0，`cargo test --workspace` 通过 231 项测试（0 失败，1 项基准测试忽略）。
+已在 Windows 11（`x86_64-pc-windows-msvc`，`rustc 1.100.1`）完成验证：`cargo clippy --workspace --all-targets -- -D warnings` 退出码为 0，`cargo test --workspace` 通过 238 项测试（0 失败，1 项基准测试忽略）。
 
 ```powershell
 cargo clippy --workspace --all-targets -- -D warnings

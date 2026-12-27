@@ -91,6 +91,18 @@ $null = New-Item -ItemType Directory -Path $pkgDir -Force
 $dstExe = Join-Path $pkgDir 'pc.exe'
 Copy-Item -LiteralPath $srcExe -Destination $dstExe -Force
 
+$pluginSrc = Join-Path $repoRoot 'plugins\pc-mcp'
+if (Test-Path -LiteralPath $pluginSrc) {
+    $pluginDst = Join-Path $pkgDir 'plugins\pc-mcp'
+    $null = New-Item -ItemType Directory -Path (Join-Path $pluginDst 'assets') -Force
+    Copy-Item -LiteralPath (Join-Path $pluginSrc 'plugin.json') -Destination (Join-Path $pluginDst 'plugin.json') -Force
+    Copy-Item -LiteralPath (Join-Path $pluginSrc 'mcp_config.json') -Destination (Join-Path $pluginDst 'mcp_config.json') -Force
+    $logoSrc = Join-Path $pluginSrc 'assets\logo.svg'
+    if (Test-Path -LiteralPath $logoSrc) {
+        Copy-Item -LiteralPath $logoSrc -Destination (Join-Path $pluginDst 'assets\logo.svg') -Force
+    }
+}
+
 $configTemplate = @'
 # PC - Portable Windows MCP Configuration
 # Copy this file to "config.toml" next to pc.exe for portable mode,
@@ -159,10 +171,14 @@ Quick Start:
    to start the local MCP server and live TUI dashboard.
 3. For Google Gemini Apps / ChatGPT Custom MCP over HTTPS:
    - Install & sign in to Tailscale, enable Funnel on your tailnet.
-   - Run: Run-PC.bat up --tunnel tailscale
+   - Public HTTPS (Funnel): Run-PC.bat up --tunnel tailscale
+   - Private tailnet HTTPS (Serve): Run-PC.bat up --tunnel tailscale-serve
    - Press [c] in the TUI to generate a 2-minute pairing code.
-4. For local Antigravity IDE / Gemini CLI (stdio):
-   - Point your MCP client config to `pc.exe` with args `["stdio"]`.
+   - Press [u] in the TUI to undo the latest file checkpoint.
+4. For local Antigravity IDE / Gemini CLI (stdio) and Antigravity Control Panel:
+   - MCP server: point your MCP client config to `pc.exe` with args `["stdio"]`.
+   - Antigravity Desktop plugin: copy `plugins\pc-mcp` to `%USERPROFILE%\.gemini\config\plugins\pc-mcp`
+     and point its `mcp_config.json` to `pc.exe` with args `["panel"]`.
 '@ + "`r`n"
 Write-Utf8NoBom (Join-Path $pkgDir 'README.txt') $readmeTxt
 

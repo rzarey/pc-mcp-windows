@@ -132,7 +132,11 @@ impl WorkspaceEngine {
         let cfg = state.config.load();
         let jail = WorkspaceJail::new(&cfg.workspaces)?;
         let secrets = SecretGuard::new(Some(cfg.data_dir.clone()));
-        let checkpoints = CheckpointManager::disabled(cfg.data_dir.clone());
+        let checkpoints = if cfg.data_dir.as_os_str().is_empty() {
+            CheckpointManager::disabled(cfg.data_dir.clone())
+        } else {
+            CheckpointManager::new(cfg.data_dir.clone())?
+        };
         let file_index = FileIndex::new();
         Ok(Self {
             state,
@@ -327,6 +331,26 @@ impl WorkspaceEngine {
         let receipt = self.checkpoints.restore_to_path(checkpoint_id, &target)?;
         self.invalidate_index(&info.mount);
         Ok(receipt)
+    }
+
+    /// Undoes the newest non-restore checkpoint that has not yet been undone.
+    pub fn checkpoint_undo_latest(&self) -> Result<RestoreReceipt, PcError> {
+        self.ensure_writes_enabled()?;
+        let items = self.checkpoints.list(128)?;
+        let already_undone: std::collections::HashSet<&str> = items
+            .iter()
+            .filter_map(|item| item.reason.strip_prefix("pre-restore:"))
+            .collect();
+        let target_info = items
+            .iter()
+            .find(|item| {
+                !item.reason.starts_with("pre-restore:")
+                    && !already_undone.contains(item.id.as_str())
+            })
+            .ok_or_else(|| {
+                PcError::NotFound("no un-restored checkpoints available to undo".to_string())
+            })?;
+        self.checkpoint_restore(&target_info.id)
     }
 
     fn ensure_writes_enabled(&self) -> Result<(), PcError> {

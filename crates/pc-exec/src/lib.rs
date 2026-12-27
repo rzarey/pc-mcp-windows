@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod diagnostics;
 pub mod git;
 pub mod jobs;
 pub mod python_and_git;
@@ -11,10 +12,11 @@ use std::sync::atomic::Ordering;
 
 use pc_core::{PcError, PcState, WorkspaceMount};
 
+pub use diagnostics::{DiagnosticItem, DiagnosticsRequest, DiagnosticsResponse};
 pub use git::{GitCommandOutput, GitDiffRequest, GitLogRequest, GitStatusRequest};
 pub use jobs::{
     ExecManageAction, ExecManageRequest, ExecManageResponse, JobPollResult, JobRegistry, JobStatus,
-    JobSummary,
+    JobSummary, JobTailResult,
 };
 pub use python_and_git::{GitRequest, PythonRunRequest, WarmPythonWorker};
 pub use runner::{
@@ -288,8 +290,24 @@ impl ExecEngine {
         )
     }
 
-    /// Manages background jobs (`list`, `poll` with monotonic byte offsets, `cancel`).
+    /// Manages background jobs (`list`, `poll` with monotonic byte offsets, `tail`, `cancel`).
     pub fn exec_manage(&self, req: ExecManageRequest) -> Result<ExecManageResponse, PcError> {
         self.jobs.manage(req)
+    }
+
+    /// Runs auto-detected or explicit project diagnostics (`cargo`, `tsc`, `python`) inside a workspace.
+    pub fn workspace_diagnostics(
+        &self,
+        req: DiagnosticsRequest,
+    ) -> Result<DiagnosticsResponse, PcError> {
+        let mount = self.resolve_workspace(req.workspace.as_deref())?;
+        let workdir = shell::resolve_shell_cwd(&mount.path, req.cwd.as_deref())?;
+        let _permit = self.semaphore.acquire_owned();
+        diagnostics::run_workspace_diagnostics(
+            mount.alias,
+            &workdir,
+            req.tool.as_deref(),
+            req.timeout_secs,
+        )
     }
 }

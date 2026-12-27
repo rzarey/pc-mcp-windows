@@ -107,6 +107,7 @@ impl JobStatus {
 pub enum ExecManageAction {
     List,
     Poll,
+    Tail,
     Cancel,
 }
 
@@ -122,9 +123,15 @@ pub struct ExecManageRequest {
     /// Monotonic stderr byte offset to read from (used by `poll`).
     #[serde(default)]
     pub stderr_offset: u64,
-    /// Maximum bytes to return per stream on `poll`.
+    /// Maximum bytes to return per stream on `poll` or `tail`.
     #[serde(default)]
     pub max_bytes: Option<usize>,
+    /// Number of trailing lines to return per stream on `tail` (default 40, max 500).
+    #[serde(default)]
+    pub lines: Option<usize>,
+    /// Optional case-insensitive substring filter for `tail`.
+    #[serde(default)]
+    pub filter: Option<String>,
 }
 
 /// Concise metadata summary for a tracked background job.
@@ -156,6 +163,16 @@ pub struct JobPollResult {
     pub truncated: bool,
 }
 
+/// Trailing line-oriented tail view for a background job.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JobTailResult {
+    pub summary: JobSummary,
+    pub stdout_lines: Vec<String>,
+    pub stderr_lines: Vec<String>,
+    pub total_stdout_bytes: u64,
+    pub total_stderr_bytes: u64,
+}
+
 /// Response payload for `exec_manage`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExecManageResponse {
@@ -164,6 +181,8 @@ pub struct ExecManageResponse {
     pub jobs: Option<Vec<JobSummary>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub poll: Option<JobPollResult>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tail: Option<JobTailResult>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cancelled: Option<JobSummary>,
 }
@@ -259,6 +278,14 @@ impl MonotonicLogBuffer {
 
     pub fn total_bytes(&self) -> u64 {
         self.total_bytes
+    }
+
+    /// Returns the newest `max_bytes` currently retained in the ring buffer.
+    #[must_use]
+    pub fn read_tail_bytes(&self, max_bytes: usize) -> Vec<u8> {
+        let take_len = self.buf.len().min(max_bytes);
+        let skip = self.buf.len().saturating_sub(take_len);
+        self.buf.iter().skip(skip).copied().collect()
     }
 }
 
@@ -512,6 +539,68 @@ impl JobRegistry {
         })
     }
 
+    /// Returns the newest trailing lines from a background job's stdout and stderr,
+    /// optionally filtered by a case-insensitive substring.
+    pub fn tail(
+        &self,
+        job_id: &str,
+        lines: usize,
+        filter: Option<&str>,
+        max_bytes: Option<usize>,
+    ) -> Result<JobTailResult, PcError> {
+        let state = self
+            .jobs
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(job_id)
+            .cloned()
+            .ok_or_else(|| PcError::NotFound(format!("background job '{job_id}' not found")))?;
+
+        let line_cap = lines.clamp(1, 500);
+        let budget = max_bytes
+            .unwrap_or(DEFAULT_MAX_OUTPUT_BYTES)
+            .clamp(256, MAX_CALLER_OUTPUT_BYTES);
+
+        let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        let summary = guard.summary();
+        let total_stdout_bytes = guard.stdout.total_bytes();
+        let total_stderr_bytes = guard.stderr.total_bytes();
+        let out_raw = guard.stdout.read_tail_bytes(budget);
+        let err_raw = guard.stderr.read_tail_bytes(budget);
+        drop(guard);
+
+        let out_text = redact_secrets(&String::from_utf8_lossy(&out_raw));
+        let err_text = redact_secrets(&String::from_utf8_lossy(&err_raw));
+        let filter_lower = filter
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
+
+        let collect_tail = |text: &str| -> Vec<String> {
+            let mut matched: Vec<String> = text
+                .lines()
+                .filter(|line| match &filter_lower {
+                    Some(needle) => line.to_ascii_lowercase().contains(needle),
+                    None => true,
+                })
+                .map(ToOwned::to_owned)
+                .collect();
+            if matched.len() > line_cap {
+                let start = matched.len() - line_cap;
+                matched.drain(0..start);
+            }
+            matched
+        };
+
+        Ok(JobTailResult {
+            summary,
+            stdout_lines: collect_tail(&out_text),
+            stderr_lines: collect_tail(&err_text),
+            total_stdout_bytes,
+            total_stderr_bytes,
+        })
+    }
+
     /// Requests graceful termination of a running background job.
     pub fn cancel(&self, job_id: &str) -> Result<JobSummary, PcError> {
         let state = self
@@ -527,13 +616,14 @@ impl JobRegistry {
         Ok(guard.summary())
     }
 
-    /// Dispatches an `ExecManageRequest` (`list`, `poll`, or `cancel`).
+    /// Dispatches an `ExecManageRequest` (`list`, `poll`, `tail`, or `cancel`).
     pub fn manage(&self, req: ExecManageRequest) -> Result<ExecManageResponse, PcError> {
         match req.action {
             ExecManageAction::List => Ok(ExecManageResponse {
                 action: ExecManageAction::List,
                 jobs: Some(self.list()),
                 poll: None,
+                tail: None,
                 cancelled: None,
             }),
             ExecManageAction::Poll => {
@@ -546,6 +636,25 @@ impl JobRegistry {
                     action: ExecManageAction::Poll,
                     jobs: None,
                     poll: Some(poll),
+                    tail: None,
+                    cancelled: None,
+                })
+            }
+            ExecManageAction::Tail => {
+                let job_id = req.job_id.as_deref().ok_or_else(|| {
+                    PcError::InvalidInput("job_id is required for exec_manage tail".to_owned())
+                })?;
+                let tail = self.tail(
+                    job_id,
+                    req.lines.unwrap_or(40),
+                    req.filter.as_deref(),
+                    req.max_bytes,
+                )?;
+                Ok(ExecManageResponse {
+                    action: ExecManageAction::Tail,
+                    jobs: None,
+                    poll: None,
+                    tail: Some(tail),
                     cancelled: None,
                 })
             }
@@ -558,6 +667,7 @@ impl JobRegistry {
                     action: ExecManageAction::Cancel,
                     jobs: None,
                     poll: None,
+                    tail: None,
                     cancelled: Some(cancelled),
                 })
             }
@@ -922,5 +1032,11 @@ mod tests {
             .unwrap();
         assert!(poll2.stdout.is_empty());
         assert_eq!(poll2.next_stdout_offset, poll1.next_stdout_offset);
+
+        let tail = registry
+            .tail(&summary.job_id, 5, Some("output_line"), Some(4096))
+            .unwrap();
+        assert_eq!(tail.stdout_lines.len(), 1);
+        assert!(tail.stdout_lines[0].contains("job_output_line"));
     }
 }

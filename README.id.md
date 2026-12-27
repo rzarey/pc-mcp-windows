@@ -4,7 +4,7 @@
 
 `pc-mcp` adalah jembatan MCP (Model Context Protocol) berbahasa Rust tanpa runtime asinkron tambahan untuk Windows 11 (`x86_64-pc-windows-msvc`) dan Linux. Aplikasi ini menghubungkan klien AI seperti Google Gemini Apps, Antigravity IDE, Gemini CLI, ChatGPT Custom MCP, Codex, dan Claude ke komputer lokal Anda melalui `stdio` atau HTTPS (lewat Tailscale Funnel dan OAuth 2.1).
 
-Biner Windows mandiri (`pc.exe`) berukuran 1,84 MB dengan static CRT (`+crt-static`), tidak memakai `tokio`, `hyper`, `axum`, `tower`, maupun `tracing`, dan hanya bergantung pada DLL sistem bawaan Windows. Seluruh kode `unsafe` untuk panggilan OS diisolasi di `pc-mcp-metal`; 7 crate lainnya menerapkan `#![forbid(unsafe_code)]`.
+Biner Windows mandiri (`pc.exe`) berukuran 1,99 MB dengan static CRT (`+crt-static`), tidak memakai `tokio`, `hyper`, `axum`, `tower`, maupun `tracing`, dan hanya bergantung pada DLL sistem bawaan Windows. Seluruh kode `unsafe` untuk panggilan OS diisolasi di `pc-mcp-metal`; 7 crate lainnya menerapkan `#![forbid(unsafe_code)]`.
 
 ## Fungsi proyek ini
 
@@ -12,8 +12,9 @@ Asisten AI di cloud maupun agen IDE lokal membutuhkan akses terkendali untuk mem
 
 - Membatasi operasi file hanya di dalam direktori yang di-mount (`WorkspaceJail`) serta menolak path traversal (`..`), symlink, NTFS directory junction, hardlink dengan `nlink > 1`, Alternate Data Streams (`::$DATA`), titik atau spasi di akhir nama file, dan nama perangkat DOS terlarang.
 - Memblokir akses ke jalur dan kredensial sensitif (`SecretGuard`), termasuk `.env`, kunci SSH, serta profil browser Windows dan Linux, sekaligus menyamarkan token atau rahasia pada log dan output perintah.
-- Mendukung transport lokal `stdio` (tanpa daemon atau tunnel) serta Streamable HTTP jarak jauh dengan OAuth 2.1, PKCE S256, Dynamic Client Registration (DCR), kode pairing Crockford 2 menit, Fail2Ban, dan Tailscale Funnel HTTPS.
-- Menyediakan dashboard terminal ANSI langsung (`pc tui`) yang menampilkan trafik per konektor (`Gemini`, `ChatGPT`, `Codex`, `Claude`, `OAuth`), detail argumen dan output yang bisa dibuka-tutup, jeda tulis instan (`[p]`), serta pencabutan sesi (`[r]`).
+- Mendukung transport lokal `stdio` (tanpa daemon atau tunnel), HTTPS privat dalam tailnet (`--tunnel tailscale-serve`), serta Streamable HTTP publik dengan OAuth 2.1, PKCE S256, Dynamic Client Registration (DCR), kode pairing Crockford 2 menit, Fail2Ban, dan Tailscale Funnel (`--tunnel tailscale`).
+- Menyediakan dashboard terminal ANSI langsung (`pc tui`) yang menampilkan trafik per konektor (`Gemini`, `ChatGPT`, `Codex`, `Claude`, `OAuth`), detail argumen dan output yang bisa dibuka-tutup, jeda tulis instan (`[p]`), undo checkpoint file satu tombol (`[u]` / `/undo`), serta pencabutan sesi (`[r]`).
+- Menyertakan plugin resmi Antigravity Desktop ([`plugins/pc-mcp`](plugins/pc-mcp)) berbasis `pc panel`, yaitu MCP App UI murni Rust (`ui://pc-mcp/control-panel.html`) untuk memantau status daemon, mengganti mode Tailscale Serve/Funnel, menerbitkan kode pairing, menjeda penulisan, dan memulihkan checkpoint file langsung di dalam Antigravity Desktop.
 
 ## Cara kerja
 
@@ -100,7 +101,8 @@ Workspace Cargo (`edition = "2024"`, `rust-version = "1.85"`) terdiri dari 8 cra
 | [`crates/pc-exec`](crates/pc-exec) | `pc-mcp-exec` | Dilarang | Eksekusi perintah (`powershell` di Windows, `sh` di Linux), `WarmPythonWorker`, pembungkus `git` dengan flag pengaman, redaksi rahasia, dan penghentian pohon proses (`taskkill /T /F` / `killpg`). |
 | [`crates/pc-computer`](crates/pc-computer) | `pc-mcp-computer` | Dilarang | Kontrol computer-use desktop (aktif di Linux dengan `--enable-desktop`; pada Windows v1 sengaja fail-closed melalui `WindowsComputerUseUnavailable`). |
 | [`crates/pc-mcp`](crates/pc-mcp) | `pc-mcp-server` | Dilarang | Router JSON-RPC MCP (`2026-07-28` dan `2025-11-25`), transport `stdio` dan Streamable HTTP (`/mcp`, `/mcp/ro`, `/healthz`, `/oauth/*`), serta skema tool adaptif OS. |
-| [`crates/pc-cli`](crates/pc-cli) | `pc-mcp` (`pc.exe`) | Dilarang | Biner CLI, daemon `up`, admin IPC loopback (`127.0.0.1:43872`), TUI ANSI, kontroler Tailscale Funnel, `doctor`, dan generator unit `systemd` Linux. |
+| [`crates/pc-cli`](crates/pc-cli) | `pc-mcp` (`pc.exe`) | Dilarang | Biner CLI, daemon `up`, server MCP App UI `panel`, admin IPC loopback (`127.0.0.1:43872`), TUI ANSI, kontroler Tailscale Serve/Funnel, `doctor`, dan generator unit `systemd` Linux. |
+| [`plugins/pc-mcp`](plugins/pc-mcp) | Plugin Antigravity | N/A | Paket plugin resmi Antigravity Desktop (`plugin.json`, `mcp_config.json`, `assets/logo.svg`) yang menjalankan `pc.exe panel` untuk panel `PC-MCP Control`. |
 | [`tests/`](tests) | `pc-integration-tests` | Dilarang | Uji integrasi `security_jail` (NTFS junction, hardlink, ADS, trailing dot), `oauth_security`, `computer_guard`, `mcp_gemini_compat`, dan `bench_tools`. |
 | [`scripts/`](scripts) | N/A | N/A | Skrip setup, instalasi, dan packaging: [`setup-windows-env.ps1`](scripts/setup-windows-env.ps1), [`install.ps1`](scripts/install.ps1), [`package-windows.ps1`](scripts/package-windows.ps1), dan [`install.sh`](scripts/install.sh). |
 
@@ -110,7 +112,11 @@ Workspace Cargo (`edition = "2024"`, `rust-version = "1.85"`) terdiri dari 8 cra
 | :--- | :--- |
 | Filesystem (Baca) | `workspace_info`, `fs_list`, `fs_read`, `fs_read_batch`, `fs_outline`, `fs_search`, `fs_glob` |
 | Filesystem (Tulis) | `fs_edit`, `fs_write`, `fs_replace_batch`, `fs_move`, `fs_delete` |
-| Eksekusi dan Git | `shell_run`, `python_run`, `git`, `exec_manage` |
+| Eksekusi dan Git | `shell_run`, `python_run`, `git`, `exec_manage` (mendukung aksi `tail` dengan jumlah baris dan filter) |
+
+Tool tambahan opsional (`--enable-all-tools`):
+- `checkpoint` (`list`, `diff`, `restore`, `undo_latest`): memeriksa dan memulihkan snapshot file otomatis sebelum penulisan di `<data_dir>/checkpoints/`.
+- `workspace_diagnostics`: menjalankan pemeriksaan compiler atau sintaks (`auto`, `cargo`, `tsc`, `python`) di dalam workspace dengan ringkasan jumlah error dan warning.
 
 Profil keamanan (`--profile`):
 - `ro`: hanya tool baca dan subcommand `git` read-only (atau gunakan endpoint `/mcp/ro`).
@@ -138,7 +144,7 @@ Profil keamanan (`--profile`):
    powershell -NoProfile -ExecutionPolicy Bypass -File scripts\setup-windows-env.ps1 -CheckOnly
    ```
    Hilangkan `-CheckOnly` untuk memasang komponen yang belum ada lewat `winget`.
-3. Build, instal ke `%LOCALAPPDATA%\pc\bin\pc.exe`, perbarui User `PATH`, buat `%APPDATA%\pc\config.toml`, dan daftarkan `pc-mcp` ke Antigravity IDE (`%USERPROFILE%\.gemini\config\mcp_config.json`, dengan backup otomatis):
+3. Build, instal ke `%LOCALAPPDATA%\pc\bin\pc.exe`, perbarui User `PATH`, buat `%APPDATA%\pc\config.toml`, daftarkan `pc-mcp` ke `%USERPROFILE%\.gemini\config\mcp_config.json` (dengan backup otomatis), dan pasang plugin Antigravity Desktop ke `%USERPROFILE%\.gemini\config\plugins\pc-mcp`:
    ```powershell
    powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install.ps1 -ConfigureAntigravity
    ```
@@ -161,9 +167,9 @@ pc install-service
 
 ## Cara pakai
 
-### Klien lokal (`stdio`, tanpa Tailscale)
+### Klien lokal (`stdio` dan plugin Antigravity Desktop, tanpa Tailscale)
 
-- Antigravity IDE: setelah menjalankan `scripts\install.ps1 -ConfigureAntigravity`, restart Antigravity IDE. IDE akan menjalankan `pc.exe stdio` secara otomatis.
+- Antigravity IDE / Desktop: setelah menjalankan `scripts\install.ps1 -ConfigureAntigravity`, restart Antigravity Desktop. Aplikasi akan menjalankan `pc.exe stdio` untuk tool workspace dan memuat plugin **PC-MCP Control** (`pc.exe panel`) untuk kontrol daemon, tunnel, pairing, dan checkpoint langsung di dalam aplikasi.
 - Gemini CLI:
   ```powershell
   gemini mcp add pc-mcp "$env:LOCALAPPDATA\pc\bin\pc.exe" stdio
@@ -183,8 +189,11 @@ pc install-service
 
 ```powershell
 pc up --tunnel none                               # Daemon HTTP lokal + TUI interaktif
+pc up --tunnel tailscale-serve                    # HTTPS privat dalam tailnet (Serve)
+pc up --tunnel tailscale                          # HTTPS publik (Funnel) untuk Gemini Web
 pc up --tunnel none --workspace "repo=D:\WORK:rw" # Mount folder proyek tertentu
 pc up --no-tui --tunnel none                      # Daemon lokal tanpa TUI
+pc panel                                          # Jalankan server MCP App UI Antigravity lewat stdio
 pc tui                                            # Tempelkan TUI ke daemon yang berjalan
 pc status                                         # Tampilkan port, profil, dan workspace aktif
 pc pair                                           # Terbitkan kode pairing 2 menit
@@ -198,7 +207,7 @@ pc stop                                           # Hentikan daemon dengan bersi
 - Klik baris, `[Enter]`, atau `[Space]`: membuka atau menutup detail argumen dan output tool.
 - `[v]`: ubah mode verbose; `[x]`: bersihkan tampilan log.
 - `[c]`: terbitkan kode pairing OAuth 2 menit.
-- `[p]`: jeda atau lanjutkan operasi tulis workspace; `[k]`: matikan atau aktifkan kill switch computer-use.
+- `[p]`: jeda atau lanjutkan operasi tulis workspace; `[u]` atau `/undo`: pulihkan checkpoint file terakhir; `[k]`: matikan atau aktifkan kill switch computer-use.
 - `[i]` / `[?]`: buka panel info endpoint atau bantuan pintasan; `[/]`: kotak perintah slash.
 - `[t]` / `[r]` / `[q]`: ubah status Tailscale Funnel, cabut semua sesi OAuth, atau keluar.
 
@@ -228,7 +237,7 @@ mode = "rw"
 
 ## Verifikasi
 
-Terverifikasi di Windows 11 (`x86_64-pc-windows-msvc`, `rustc 1.100.1`): `cargo clippy --workspace --all-targets -- -D warnings` keluar dengan kode 0 dan `cargo test --workspace` meluluskan 231 test (0 gagal, 1 benchmark diabaikan).
+Terverifikasi di Windows 11 (`x86_64-pc-windows-msvc`, `rustc 1.100.1`): `cargo clippy --workspace --all-targets -- -D warnings` keluar dengan kode 0 dan `cargo test --workspace` meluluskan 238 test (0 gagal, 1 benchmark diabaikan).
 
 ```powershell
 cargo clippy --workspace --all-targets -- -D warnings

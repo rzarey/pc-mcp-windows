@@ -1,0 +1,13 @@
+{
+  "name": "pc-mcp",
+  "displayName": "PC-MCP Control",
+  "version": "1.3.0",
+  "description": "Manage pc-mcp daemon status, Tailscale Serve or Funnel, OAuth pairing codes, write pause, and file checkpoints inside Antigravity Desktop.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Open the PC-MCP Control panel",
+    "Check pc-mcp daemon status and recent file checkpoints",
+    "Issue a 2-minute pairing code for pc-mcp"
+  ],
+  "keywords": ["pc-mcp", "mcp-app", "tailscale", "checkpoints", "windows"]
+}

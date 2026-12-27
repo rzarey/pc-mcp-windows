@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod admin_ipc;
+mod panel;
 mod systemd;
 mod tui;
 mod tunnel;
@@ -48,6 +49,7 @@ USAGE:\n\
 COMMANDS:\n\
   up, start, serve, run        Start the Remote MCP HTTP daemon + live TUI (default)\n\
   stdio                        Run zero-overhead local stdio MCP transport\n\
+  panel                        Run the Antigravity MCP App UI control panel over stdio\n\
   pair                         Mint a one-time 2-minute pairing code on the running daemon\n\
   status, st                   Display live status from the running daemon\n\
   revoke                       Revoke all active OAuth sessions and tokens\n\
@@ -73,7 +75,7 @@ UP OPTIONS:\n\
   --listen-mcp <addr>          Address for MCP HTTP server (default: 127.0.0.1:43871)\n\
   --listen-admin <addr>        Address for loopback admin plane (default: 127.0.0.1:43872)\n\
   --public-origin <url>        Public HTTPS origin (e.g. https://box.tail1234.ts.net)\n\
-  --tunnel <mode>              Tunnel mode: auto | tailscale | none\n\
+  --tunnel <mode>              Tunnel mode: auto | tailscale | tailscale-serve | none\n\
   --profile <profile>          Security profile: ro | standard | elevated\n\
   --computer <scope>           Computer-use scope: off | observe | act\n\
   --workspace <spec>           Mount workspace as alias=path[:ro|:rw] (repeatable)\n\
@@ -114,6 +116,7 @@ enum CliAction {
 enum Commands {
     Up(UpArgs),
     Stdio(StdioArgs),
+    Panel,
     Pair(PairArgs),
     Pause(PauseArgs),
     Resume,
@@ -379,6 +382,10 @@ fn parse_cli(args: &[String], env: &EnvDefaults) -> CliResult<Cli> {
             Commands::Up(parse_up_args(&sub_args)?)
         }
         Some("stdio") => Commands::Stdio(parse_stdio_args(&sub_args)?),
+        Some("panel") => {
+            reject_extra_args("panel", &sub_args)?;
+            Commands::Panel
+        }
         Some("pair") => Commands::Pair(parse_pair_args(&sub_args)?),
         Some("pause") => Commands::Pause(parse_pause_args(&sub_args)?),
         Some("resume") => {
@@ -698,6 +705,7 @@ fn run_main(cli: Cli) -> CliResult<()> {
             apply_stdio_overrides(&mut config, &args)?;
             run_stdio(config)
         }
+        Commands::Panel => panel::run_panel(config, admin_addr),
         Commands::Pair(args) => {
             let client = AdminClient::new(admin_addr)?;
             let receipt = client.pair(args.profile.into(), args.computer.into())?;
@@ -1029,9 +1037,14 @@ fn apply_stdio_overrides(config: &mut PcConfig, args: &StdioArgs) -> CliResult<(
     Ok(())
 }
 
-fn build_services(
-    config: PcConfig,
-) -> CliResult<(Arc<PcState>, Arc<AuthService>, Arc<McpServer>)> {
+struct BuiltServices {
+    state: Arc<PcState>,
+    auth: Arc<AuthService>,
+    workspace: Arc<WorkspaceEngine>,
+    mcp: Arc<McpServer>,
+}
+
+fn build_services(config: PcConfig) -> CliResult<BuiltServices> {
     std::fs::create_dir_all(&config.data_dir)
         .map_err(|err| format!("failed to create data_dir {}: {err}", config.data_dir.display()))?;
 
@@ -1062,11 +1075,16 @@ fn build_services(
     let mcp = Arc::new(McpServer::new(
         Arc::clone(&state),
         Arc::clone(&auth),
-        workspace,
+        Arc::clone(&workspace),
         exec,
         computer,
     ));
-    Ok((state, auth, mcp))
+    Ok(BuiltServices {
+        state,
+        auth,
+        workspace,
+        mcp,
+    })
 }
 
 fn run_up(
@@ -1085,7 +1103,12 @@ fn run_up(
     let listen_mcp = config.listen_mcp;
     let listen_admin = config.listen_admin;
 
-    let (state, auth, mcp) = build_services(config)?;
+    let BuiltServices {
+        state,
+        auth,
+        workspace,
+        mcp,
+    } = build_services(config)?;
 
     let mcp_listener = TcpListener::bind(listen_mcp)
         .map_err(|err| format!("failed to bind MCP listener on {listen_mcp}: {err}"))?;
@@ -1116,6 +1139,7 @@ fn run_up(
     let admin_ctx = AdminContext {
         state: Arc::clone(&state),
         auth: Arc::clone(&auth),
+        workspace: Arc::clone(&workspace),
         tunnel: Arc::clone(&tunnel_controller),
         shutdown: shutdown.clone(),
         started_at: Instant::now(),
@@ -1124,6 +1148,9 @@ fn run_up(
     let tunnel_note = match tunnel_provider {
         TunnelProvider::Tailscale => {
             tunnel_controller.start(TunnelProvider::Tailscale, listen_mcp.port())?
+        }
+        TunnelProvider::TailscaleServe => {
+            tunnel_controller.start(TunnelProvider::TailscaleServe, listen_mcp.port())?
         }
         TunnelProvider::Auto => {
             let detected = detect_providers();
@@ -1217,8 +1244,10 @@ fn run_up(
 }
 
 fn run_stdio(config: PcConfig) -> CliResult<()> {
-    let (_state, _auth, mcp) = build_services(config)?;
-    mcp.run_stdio()
+    let services = build_services(config)?;
+    services
+        .mcp
+        .run_stdio()
         .map_err(|err| format!("stdio MCP transport failed: {err}"))
 }
 
@@ -1519,6 +1548,19 @@ mod tests {
             parse_test(&["stdio", "--profile", "ro"])?.action,
             CliAction::Run(Commands::Stdio(_))
         ));
+        assert!(matches!(
+            parse_test(&["panel"])?.action,
+            CliAction::Run(Commands::Panel)
+        ));
+        assert!(parse_test(&["panel", "--extra"]).is_err());
+
+        let serve_cli = parse_test(&["up", "--tunnel", "tailscale-serve"])?;
+        match serve_cli.action {
+            CliAction::Run(Commands::Up(args)) => {
+                assert_eq!(args.tunnel, Some(TunnelProvider::TailscaleServe));
+            }
+            other => return Err(format!("unexpected action: {other:?}")),
+        }
 
         for install_cmd in ["install", "install-service", "install-services", "service"] {
             assert!(matches!(

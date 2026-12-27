@@ -17,12 +17,13 @@ use pc_computer::{
 use pc_core::mini_http::StatusCode;
 use pc_core::{AuditEvent, CallerIdentity, PcError, SecurityProfile};
 use pc_exec::{
-    ExecManageRequest, ExecRunRequest, GitRequest, PythonRunRequest, ShellRunRequest,
+    DiagnosticsRequest, ExecManageRequest, ExecRunRequest, GitRequest, PythonRunRequest,
+    ShellRunRequest,
 };
 use pc_workspace::{
-    BatchReplaceRequest, DeleteRequest, EditRequest, FsListRequest, FsOutlineRequest,
-    FsReadBatchRequest, FsReadRequest, GlobRequest, MoveRequest, PatchRequest, SearchRequest,
-    WriteFileRequest,
+    BatchReplaceRequest, CheckpointRequest, DeleteRequest, EditRequest, FsListRequest,
+    FsOutlineRequest, FsReadBatchRequest, FsReadRequest, GlobRequest, MoveRequest, PatchRequest,
+    SearchRequest, WriteFileRequest,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -424,6 +425,39 @@ impl McpServer {
                 let resp = self.workspace.fs_delete(req)?;
                 to_json_tool_result(&resp, include_structured)
             }
+            "checkpoint" => {
+                let req: CheckpointRequest = parse_args(arguments, tool_name)?;
+                match req.action.as_str() {
+                    "list" => {
+                        let limit = req.limit.unwrap_or(20).clamp(1, 100);
+                        let items = self.workspace.checkpoint_list(limit)?;
+                        to_json_tool_result(&json!({ "checkpoints": items }), include_structured)
+                    }
+                    "diff" => {
+                        let id = req.id.as_deref().ok_or_else(|| {
+                            PcError::InvalidInput("checkpoint id is required for diff".to_owned())
+                        })?;
+                        let diff = self.workspace.checkpoint_diff(id)?;
+                        to_json_tool_result(&json!({ "id": id, "diff": diff }), include_structured)
+                    }
+                    "restore" => {
+                        let id = req.id.as_deref().ok_or_else(|| {
+                            PcError::InvalidInput(
+                                "checkpoint id is required for restore".to_owned(),
+                            )
+                        })?;
+                        let receipt = self.workspace.checkpoint_restore(id)?;
+                        to_json_tool_result(&receipt, include_structured)
+                    }
+                    "undo_latest" => {
+                        let receipt = self.workspace.checkpoint_undo_latest()?;
+                        to_json_tool_result(&receipt, include_structured)
+                    }
+                    other => Err(PcError::InvalidInput(format!(
+                        "unsupported checkpoint action '{other}'; expected list, diff, restore, or undo_latest"
+                    ))),
+                }
+            }
             "git" => {
                 let mut req: GitRequest = parse_args(arguments, tool_name)?;
                 req.profile = effective_profile;
@@ -452,6 +486,11 @@ impl McpServer {
             "exec_manage" => {
                 let req: ExecManageRequest = parse_args(arguments, tool_name)?;
                 let resp = self.exec.exec_manage(req)?;
+                to_json_tool_result(&resp, include_structured)
+            }
+            "workspace_diagnostics" => {
+                let req: DiagnosticsRequest = parse_args(arguments, tool_name)?;
+                let resp = self.exec.workspace_diagnostics(req)?;
                 to_json_tool_result(&resp, include_structured)
             }
 

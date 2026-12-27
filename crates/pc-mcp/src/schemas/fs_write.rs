@@ -346,6 +346,44 @@ pub fn specs(enable_all_tools: bool) -> Vec<ToolSpec> {
                 },
             },
         });
+
+        tools.push(ToolSpec {
+            policy: ToolPolicy {
+                name: "checkpoint",
+                required_profile: SecurityProfile::Standard,
+                required_computer_scope: ComputerScope::Disabled,
+                is_write: false,
+                requires_desktop: false,
+                requires_all_tools: true,
+            },
+            descriptor: ToolDescriptor {
+                name: "checkpoint",
+                title: super::tool_title("checkpoint"),
+                description: host_desc!(
+                    "List, diff, restore, or undo the latest pre-mutation file checkpoint on the user's ",
+                    "."
+                ),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": ["list", "diff", "restore", "undo_latest"]
+                        },
+                        "id": { "type": "string" },
+                        "limit": { "type": "integer", "minimum": 1, "maximum": 100 }
+                    },
+                    "required": ["action"],
+                    "additionalProperties": false
+                }),
+                annotations: ToolAnnotations {
+                    read_only_hint: false,
+                    destructive_hint: false,
+                    idempotent_hint: false,
+                    open_world_hint: false,
+                },
+            },
+        });
     }
 
     tools

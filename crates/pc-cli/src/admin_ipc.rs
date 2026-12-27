@@ -35,6 +35,7 @@ const FORBIDDEN_ADMIN_PREFIXES: &[&str] = &["x-forwarded-", "cf-", "tailscale-"]
 pub struct AdminContext {
     pub state: Arc<PcState>,
     pub auth: Arc<AuthService>,
+    pub workspace: Arc<pc_workspace::WorkspaceEngine>,
     pub tunnel: Arc<crate::tunnel::TunnelController>,
     pub shutdown: ShutdownSignal,
     pub started_at: Instant,
@@ -73,6 +74,22 @@ pub struct AdminStatusResponse {
 pub struct TunnelToggleResponse {
     pub active: bool,
     pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TunnelModeRequest {
+    pub mode: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AdminCheckpointsResponse {
+    pub checkpoints: Vec<pc_workspace::CheckpointInfo>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UndoCheckpointRequest {
+    #[serde(default)]
+    pub id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -436,6 +453,22 @@ fn dispatch_admin_request(ctx: &AdminContext, req: &AdminHttpRequest) -> AdminHt
         ("POST", "/admin/revoke") => handle_revoke(ctx),
         ("POST", "/admin/stop") => handle_stop(ctx),
         ("POST", "/admin/tunnel/toggle") => handle_tunnel_toggle(ctx),
+        ("POST", "/admin/tunnel/mode") => match parse_json_body::<TunnelModeRequest>(&req.body) {
+            Ok(payload) => handle_tunnel_mode(ctx, payload),
+            Err(resp) => resp,
+        },
+        ("GET", "/admin/checkpoints") => handle_checkpoints_list(ctx),
+        ("POST", "/admin/checkpoints/undo") => {
+            let payload = if req.body.is_empty() {
+                UndoCheckpointRequest::default()
+            } else {
+                match parse_json_body::<UndoCheckpointRequest>(&req.body) {
+                    Ok(p) => p,
+                    Err(resp) => return resp,
+                }
+            };
+            handle_checkpoints_undo(ctx, payload)
+        }
         ("GET", "/admin/logs") => handle_logs(ctx),
         ("POST", "/admin/logs/clear") => handle_logs_clear(ctx),
         (
@@ -448,6 +481,9 @@ fn dispatch_admin_request(ctx: &AdminContext, req: &AdminHttpRequest) -> AdminHt
             | "/admin/revoke"
             | "/admin/stop"
             | "/admin/tunnel/toggle"
+            | "/admin/tunnel/mode"
+            | "/admin/checkpoints"
+            | "/admin/checkpoints/undo"
             | "/admin/logs"
             | "/admin/logs/clear",
         ) => AdminHttpResponse::empty(405, "Method Not Allowed"),
@@ -575,6 +611,36 @@ fn handle_tunnel_toggle(ctx: &AdminContext) -> AdminHttpResponse {
     }
 }
 
+fn handle_tunnel_mode(ctx: &AdminContext, req: TunnelModeRequest) -> AdminHttpResponse {
+    let mcp_port = ctx.state.current_config().listen_mcp.port();
+    match ctx.tunnel.set_mode(&req.mode, mcp_port) {
+        Ok((active, message)) => {
+            AdminHttpResponse::json(200, "OK", &TunnelToggleResponse { active, message })
+        }
+        Err(err) => AdminHttpResponse::error(400, "Bad Request", err),
+    }
+}
+
+fn handle_checkpoints_list(ctx: &AdminContext) -> AdminHttpResponse {
+    match ctx.workspace.checkpoint_list(30) {
+        Ok(checkpoints) => {
+            AdminHttpResponse::json(200, "OK", &AdminCheckpointsResponse { checkpoints })
+        }
+        Err(err) => AdminHttpResponse::error(500, "Internal Server Error", err.to_string()),
+    }
+}
+
+fn handle_checkpoints_undo(ctx: &AdminContext, req: UndoCheckpointRequest) -> AdminHttpResponse {
+    let res = match req.id.as_deref() {
+        Some(id) if !id.trim().is_empty() => ctx.workspace.checkpoint_restore(id.trim()),
+        _ => ctx.workspace.checkpoint_undo_latest(),
+    };
+    match res {
+        Ok(receipt) => AdminHttpResponse::json(200, "OK", &receipt),
+        Err(err) => AdminHttpResponse::error(400, "Bad Request", err.to_string()),
+    }
+}
+
 fn handle_logs(ctx: &AdminContext) -> AdminHttpResponse {
     let (total_calls, logs) = ctx.state.tool_logs.snapshot(200);
     AdminHttpResponse::json(200, "OK", &AdminLogsResponse { total_calls, logs })
@@ -669,6 +735,29 @@ impl AdminClient {
     pub fn toggle_tunnel(&self) -> CliResult<TunnelToggleResponse> {
         let (status, body) = self.request("POST", "/admin/tunnel/toggle", Some(b"{}"))?;
         parse_json_response(status, &body, "tunnel toggle")
+    }
+
+    pub fn set_tunnel_mode(&self, mode: &str) -> CliResult<TunnelToggleResponse> {
+        let payload = serde_json::to_vec(&TunnelModeRequest {
+            mode: mode.to_string(),
+        })
+        .map_err(|err| format!("failed to serialize tunnel mode request: {err}"))?;
+        let (status, body) = self.request("POST", "/admin/tunnel/mode", Some(&payload))?;
+        parse_json_response(status, &body, "tunnel mode")
+    }
+
+    pub fn checkpoints(&self) -> CliResult<AdminCheckpointsResponse> {
+        let (status, body) = self.request("GET", "/admin/checkpoints", None)?;
+        parse_json_response(status, &body, "checkpoints")
+    }
+
+    pub fn undo_checkpoint(&self, id: Option<&str>) -> CliResult<pc_workspace::RestoreReceipt> {
+        let payload = serde_json::to_vec(&UndoCheckpointRequest {
+            id: id.map(ToOwned::to_owned),
+        })
+        .map_err(|err| format!("failed to serialize undo checkpoint request: {err}"))?;
+        let (status, body) = self.request("POST", "/admin/checkpoints/undo", Some(&payload))?;
+        parse_json_response(status, &body, "undo checkpoint")
     }
 
     fn request(

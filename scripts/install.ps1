@@ -245,6 +245,48 @@ function Update-AntigravityConfig([string]$BinPath) {
     Write-Action "Wrote Antigravity MCP config: $configPath ($AntigravityTransport)"
 }
 
+function New-AntigravityPluginMcpJson([string]$BinPath) {
+    $server = New-Object psobject
+    $panelArgs = @('panel')
+    $server | Add-Member -NotePropertyName 'command' -NotePropertyValue $BinPath
+    $server | Add-Member -NotePropertyName 'args' -NotePropertyValue $panelArgs
+
+    $servers = New-Object psobject
+    $servers | Add-Member -NotePropertyName 'pc-mcp-control' -NotePropertyValue $server
+
+    $root = New-Object psobject
+    $root | Add-Member -NotePropertyName 'mcpServers' -NotePropertyValue $servers
+    return ($root | ConvertTo-Json -Depth 6)
+}
+
+function Install-AntigravityPlugin([string]$RepoRoot, [string]$BinPath) {
+    if ([string]::IsNullOrWhiteSpace($env:USERPROFILE)) {
+        Fail 'USERPROFILE must be set to install the Antigravity plugin'
+    }
+    $pluginSrc = Join-Path $RepoRoot 'plugins\pc-mcp'
+    if (-not (Test-Path -LiteralPath $pluginSrc)) {
+        Write-Action "Plugin source not found at $pluginSrc; skipping Antigravity plugin install."
+        return
+    }
+    $pluginDest = Join-Path $env:USERPROFILE '.gemini\config\plugins\pc-mcp'
+    if ($DryRun) {
+        Write-Action "Would install Antigravity plugin PC-MCP Control to $pluginDest (command: $BinPath args panel)"
+        return
+    }
+    $assetsDest = Join-Path $pluginDest 'assets'
+    if (-not (Test-Path -LiteralPath $assetsDest)) {
+        New-Item -ItemType Directory -Path $assetsDest -Force | Out-Null
+    }
+    Copy-Item -LiteralPath (Join-Path $pluginSrc 'plugin.json') -Destination (Join-Path $pluginDest 'plugin.json') -Force
+    $logoSrc = Join-Path $pluginSrc 'assets\logo.svg'
+    if (Test-Path -LiteralPath $logoSrc) {
+        Copy-Item -LiteralPath $logoSrc -Destination (Join-Path $assetsDest 'logo.svg') -Force
+    }
+    $pluginMcpJson = New-AntigravityPluginMcpJson -BinPath $BinPath
+    Write-Utf8NoBom -Path (Join-Path $pluginDest 'mcp_config.json') -Text ($pluginMcpJson + "`n")
+    Write-Action "Installed Antigravity plugin: $pluginDest (PC-MCP Control)"
+}
+
 function Invoke-PcWindowsInstall {
     $repoRoot = Split-Path -Parent $PSScriptRoot
     $binDir = Join-Path $Prefix 'bin'
@@ -265,6 +307,15 @@ function Invoke-PcWindowsInstall {
             Write-Action "Removed $binDest"
         } else {
             Write-Action "Binary not present: $binDest"
+        }
+        if (-not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) {
+            $pluginDest = Join-Path $env:USERPROFILE '.gemini\config\plugins\pc-mcp'
+            if ($DryRun) {
+                Write-Action "Would remove Antigravity plugin (if present): $pluginDest"
+            } elseif (Test-Path -LiteralPath $pluginDest) {
+                Remove-Item -LiteralPath $pluginDest -Recurse -Force
+                Write-Action "Removed Antigravity plugin: $pluginDest"
+            }
         }
         Write-Action "Preserved config ($configFile) and data ($dataDir). User PATH was left unchanged."
         return
@@ -313,7 +364,21 @@ function Invoke-PcWindowsInstall {
         if (-not (Test-Path -LiteralPath $binDir)) {
             New-Item -ItemType Directory -Path $binDir -Force | Out-Null
         }
-        Copy-Item -LiteralPath $binSrc -Destination $binDest -Force
+        $staleOld = "$binDest.old"
+        if (Test-Path -LiteralPath $staleOld) {
+            try { Remove-Item -LiteralPath $staleOld -Force -ErrorAction Stop } catch {}
+        }
+        try {
+            Copy-Item -LiteralPath $binSrc -Destination $binDest -Force -ErrorAction Stop
+        } catch {
+            if (Test-Path -LiteralPath $binDest) {
+                Move-Item -LiteralPath $binDest -Destination $staleOld -Force
+                Copy-Item -LiteralPath $binSrc -Destination $binDest -Force
+                Write-Action "Replaced running binary (old image moved to $staleOld; restart Antigravity/daemon to load the new binary)"
+            } else {
+                throw
+            }
+        }
         Write-Action "Installed $binDest"
     }
 
@@ -335,6 +400,7 @@ function Invoke-PcWindowsInstall {
 
     if ($ConfigureAntigravity) {
         Update-AntigravityConfig $binDest
+        Install-AntigravityPlugin -RepoRoot $repoRoot -BinPath $binDest
     }
 }
 

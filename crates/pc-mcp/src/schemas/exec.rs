@@ -139,17 +139,19 @@ pub fn specs(enable_all_tools: bool) -> Vec<ToolSpec> {
                 name: "exec_manage",
                 title: super::tool_title("exec_manage"),
                 description: host_desc!(
-                    "List, poll incremental output from, or cancel tracked background jobs on the user's ",
+                    "List, poll incremental output, read trailing filtered lines, or cancel tracked background jobs on the user's ",
                     "."
                 ),
                 input_schema: json!({
                     "type": "object",
                     "properties": {
-                        "action": { "type": "string", "enum": ["list", "poll", "cancel"] },
+                        "action": { "type": "string", "enum": ["list", "poll", "tail", "cancel"] },
                         "job_id": { "type": "string" },
                         "stdout_offset": { "type": "integer", "minimum": 0 },
                         "stderr_offset": { "type": "integer", "minimum": 0 },
-                        "max_bytes": { "type": "integer", "minimum": 1, "maximum": 262144 }
+                        "max_bytes": { "type": "integer", "minimum": 1, "maximum": 262144 },
+                        "lines": { "type": "integer", "minimum": 1, "maximum": 500 },
+                        "filter": { "type": "string" }
                     },
                     "required": ["action"],
                     "additionalProperties": false
@@ -197,6 +199,41 @@ pub fn specs(enable_all_tools: bool) -> Vec<ToolSpec> {
                     "additionalProperties": false
                 }),
                 annotations: exec_ann,
+            },
+        });
+
+        tools.push(ToolSpec {
+            policy: ToolPolicy {
+                name: "workspace_diagnostics",
+                required_profile: SecurityProfile::Standard,
+                required_computer_scope: ComputerScope::Disabled,
+                is_write: false,
+                requires_desktop: false,
+                requires_all_tools: true,
+            },
+            descriptor: ToolDescriptor {
+                name: "workspace_diagnostics",
+                title: super::tool_title("workspace_diagnostics"),
+                description: host_desc!(
+                    "Run auto-detected or explicit project diagnostics (cargo, tsc, python) inside a workspace on the user's ",
+                    " and return structured errors and warnings."
+                ),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "workspace": { "type": "string" },
+                        "cwd": { "type": "string" },
+                        "tool": { "type": "string", "enum": ["auto", "cargo", "tsc", "python"] },
+                        "timeout_secs": { "type": "integer", "minimum": 5, "maximum": 120 }
+                    },
+                    "additionalProperties": false
+                }),
+                annotations: ToolAnnotations {
+                    read_only_hint: true,
+                    destructive_hint: false,
+                    idempotent_hint: true,
+                    open_world_hint: false,
+                },
             },
         });
     }

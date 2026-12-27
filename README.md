@@ -4,7 +4,7 @@
 
 `pc-mcp` is a zero-runtime Rust MCP (Model Context Protocol) bridge for Windows 11 (`x86_64-pc-windows-msvc`) and Linux. It connects AI clients such as Google Gemini Apps, Antigravity IDE, Gemini CLI, ChatGPT Custom MCP, Codex, and Claude to your local machine over `stdio` or HTTPS (via Tailscale Funnel and OAuth 2.1).
 
-The standalone Windows binary (`pc.exe`) builds to 1.84 MB with static CRT (`+crt-static`), uses no async runtime (`tokio`, `hyper`, `axum`, `tower`, or `tracing`), and depends only on built-in Windows system DLLs. All `unsafe` OS calls stay inside `pc-mcp-metal`; the other 7 workspace crates enforce `#![forbid(unsafe_code)]`.
+The standalone Windows binary (`pc.exe`) builds to 1.99 MB with static CRT (`+crt-static`), uses no async runtime (`tokio`, `hyper`, `axum`, `tower`, or `tracing`), and depends only on built-in Windows system DLLs. All `unsafe` OS calls stay inside `pc-mcp-metal`; the other 7 workspace crates enforce `#![forbid(unsafe_code)]`.
 
 ## What this project does
 
@@ -12,8 +12,9 @@ Cloud AI assistants and local IDE agents need controlled access to read code, ed
 
 - Confines file operations to mounted directories (`WorkspaceJail`) and blocks path traversal (`..`), symlinks, NTFS directory junctions, hardlinks with `nlink > 1`, Alternate Data Streams (`::$DATA`), trailing dots or spaces, and reserved DOS device names.
 - Blocks access to sensitive paths and credentials (`SecretGuard`), including `.env`, SSH keys, and Windows or Linux browser profile stores, while redacting secrets in logs and command output.
-- Supports both local `stdio` transport (no daemon or tunnel required) and remote Streamable HTTP with OAuth 2.1, PKCE S256, Dynamic Client Registration (DCR), 2-minute Crockford pairing codes, Fail2Ban lockout, and Tailscale Funnel HTTPS.
-- Provides a live ANSI terminal dashboard (`pc tui`) showing per-connector traffic (`Gemini`, `ChatGPT`, `Codex`, `Claude`, `OAuth`), expandable tool arguments and output, instant write pause (`[p]`), and session revocation (`[r]`).
+- Supports local `stdio` transport (no daemon or tunnel required), private tailnet HTTPS (`--tunnel tailscale-serve`), and public Streamable HTTP with OAuth 2.1, PKCE S256, Dynamic Client Registration (DCR), 2-minute Crockford pairing codes, Fail2Ban lockout, and Tailscale Funnel (`--tunnel tailscale`).
+- Provides a live ANSI terminal dashboard (`pc tui`) showing per-connector traffic (`Gemini`, `ChatGPT`, `Codex`, `Claude`, `OAuth`), expandable tool arguments and output, instant write pause (`[p]`), one-key file checkpoint undo (`[u]` / `/undo`), and session revocation (`[r]`).
+- Ships an official Antigravity Desktop plugin ([`plugins/pc-mcp`](plugins/pc-mcp)) backed by `pc panel`, a pure-Rust MCP App UI (`ui://pc-mcp/control-panel.html`) for managing daemon status, Tailscale Serve/Funnel, pairing codes, write pause, and file checkpoints inside Antigravity Desktop.
 
 ## How it works
 
@@ -100,7 +101,8 @@ The Cargo workspace (`edition = "2024"`, `rust-version = "1.85"`) consists of 8 
 | [`crates/pc-exec`](crates/pc-exec) | `pc-mcp-exec` | Forbidden | Command execution (`powershell` on Windows, `sh` on Linux), `WarmPythonWorker`, hardened `git` wrappers, secret redaction, and process-tree cleanup (`taskkill /T /F` / `killpg`). |
 | [`crates/pc-computer`](crates/pc-computer) | `pc-mcp-computer` | Forbidden | Desktop computer-use controls (enabled on Linux with `--enable-desktop`; intentionally fail-closed on Windows v1 via `WindowsComputerUseUnavailable`). |
 | [`crates/pc-mcp`](crates/pc-mcp) | `pc-mcp-server` | Forbidden | MCP JSON-RPC router (`2026-07-28` and `2025-11-25`), `stdio` and Streamable HTTP transports (`/mcp`, `/mcp/ro`, `/healthz`, `/oauth/*`), and OS-aware tool schemas. |
-| [`crates/pc-cli`](crates/pc-cli) | `pc-mcp` (`pc.exe`) | Forbidden | CLI binary, `up` daemon, loopback admin IPC (`127.0.0.1:43872`), ANSI TUI, Tailscale Funnel controller, `doctor`, and Linux `systemd` unit generator. |
+| [`crates/pc-cli`](crates/pc-cli) | `pc-mcp` (`pc.exe`) | Forbidden | CLI binary, `up` daemon, `panel` MCP App UI server, loopback admin IPC (`127.0.0.1:43872`), ANSI TUI, Tailscale Serve/Funnel controller, `doctor`, and Linux `systemd` unit generator. |
+| [`plugins/pc-mcp`](plugins/pc-mcp) | Antigravity Plugin | N/A | Official Antigravity Desktop plugin bundle (`plugin.json`, `mcp_config.json`, `assets/logo.svg`) that launches `pc.exe panel` for the `PC-MCP Control` panel. |
 | [`tests/`](tests) | `pc-integration-tests` | Forbidden | Integration tests covering `security_jail` (NTFS junction, hardlink, ADS, trailing dot), `oauth_security`, `computer_guard`, `mcp_gemini_compat`, and `bench_tools`. |
 | [`scripts/`](scripts) | N/A | N/A | Setup, installer, and packaging scripts: [`setup-windows-env.ps1`](scripts/setup-windows-env.ps1), [`install.ps1`](scripts/install.ps1), [`package-windows.ps1`](scripts/package-windows.ps1), and [`install.sh`](scripts/install.sh). |
 
@@ -110,7 +112,11 @@ The Cargo workspace (`edition = "2024"`, `rust-version = "1.85"`) consists of 8 
 | :--- | :--- |
 | Filesystem (Read) | `workspace_info`, `fs_list`, `fs_read`, `fs_read_batch`, `fs_outline`, `fs_search`, `fs_glob` |
 | Filesystem (Write) | `fs_edit`, `fs_write`, `fs_replace_batch`, `fs_move`, `fs_delete` |
-| Execution and Git | `shell_run`, `python_run`, `git`, `exec_manage` |
+| Execution and Git | `shell_run`, `python_run`, `git`, `exec_manage` (supports `tail` with line count and filter) |
+
+Optional extended tools (`--enable-all-tools`):
+- `checkpoint` (`list`, `diff`, `restore`, `undo_latest`): inspect and roll back automatic pre-write file snapshots stored under `<data_dir>/checkpoints/`.
+- `workspace_diagnostics`: run bounded compiler or syntax checks (`auto`, `cargo`, `tsc`, `python`) inside a mounted workspace and return structured error and warning counts.
 
 Security profiles (`--profile`):
 - `ro`: read-only workspace tools and read-only `git` subcommands (or connect to `/mcp/ro`).
@@ -138,7 +144,7 @@ Security profiles (`--profile`):
    powershell -NoProfile -ExecutionPolicy Bypass -File scripts\setup-windows-env.ps1 -CheckOnly
    ```
    Omit `-CheckOnly` to install missing components via `winget`.
-3. Build, install to `%LOCALAPPDATA%\pc\bin\pc.exe`, update user `PATH`, create `%APPDATA%\pc\config.toml`, and register `pc-mcp` in Antigravity IDE (`%USERPROFILE%\.gemini\config\mcp_config.json`, with automatic backup):
+3. Build, install to `%LOCALAPPDATA%\pc\bin\pc.exe`, update user `PATH`, create `%APPDATA%\pc\config.toml`, register `pc-mcp` in `%USERPROFILE%\.gemini\config\mcp_config.json` (with automatic backup), and install the Antigravity Desktop plugin to `%USERPROFILE%\.gemini\config\plugins\pc-mcp`:
    ```powershell
    powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install.ps1 -ConfigureAntigravity
    ```
@@ -161,9 +167,9 @@ pc install-service
 
 ## Usage
 
-### Local clients (`stdio`, no Tailscale required)
+### Local clients (`stdio` and Antigravity Desktop plugin, no Tailscale required)
 
-- Antigravity IDE: after running `scripts\install.ps1 -ConfigureAntigravity`, restart Antigravity IDE. It launches `pc.exe stdio` automatically.
+- Antigravity IDE / Desktop: after running `scripts\install.ps1 -ConfigureAntigravity`, restart Antigravity Desktop. It launches `pc.exe stdio` for workspace tools and loads the **PC-MCP Control** plugin (`pc.exe panel`) for live daemon, tunnel, pairing, and checkpoint controls inside the app.
 - Gemini CLI:
   ```powershell
   gemini mcp add pc-mcp "$env:LOCALAPPDATA\pc\bin\pc.exe" stdio
@@ -183,8 +189,11 @@ pc install-service
 
 ```powershell
 pc up --tunnel none                               # Local HTTP daemon + interactive TUI
+pc up --tunnel tailscale-serve                    # Private tailnet HTTPS (Serve)
+pc up --tunnel tailscale                          # Public HTTPS (Funnel) for Gemini Web
 pc up --tunnel none --workspace "repo=D:\WORK:rw" # Mount a specific directory
 pc up --no-tui --tunnel none                      # Headless local daemon
+pc panel                                          # Run Antigravity MCP App UI server over stdio
 pc tui                                            # Attach TUI to a running daemon
 pc status                                         # Show active ports, profile, and workspaces
 pc pair                                           # Issue a 2-minute pairing code
@@ -198,7 +207,7 @@ pc stop                                           # Stop the running daemon clea
 - Click a row, `[Enter]`, or `[Space]`: expand or collapse tool arguments and output.
 - `[v]`: toggle verbose mode; `[x]`: clear log view.
 - `[c]`: issue a 2-minute OAuth pairing code.
-- `[p]`: pause or resume workspace writes; `[k]`: toggle computer-use kill switch.
+- `[p]`: pause or resume workspace writes; `[u]` or `/undo`: undo the latest file checkpoint; `[k]`: toggle computer-use kill switch.
 - `[i]` / `[?]`: toggle endpoint info drawer or help overlay; `[/]`: slash command bar.
 - `[t]` / `[r]` / `[q]`: toggle Tailscale Funnel, revoke all OAuth sessions, or quit.
 
@@ -228,7 +237,7 @@ mode = "rw"
 
 ## Verification
 
-Verified on Windows 11 (`x86_64-pc-windows-msvc`, `rustc 1.100.1`): `cargo clippy --workspace --all-targets -- -D warnings` exits 0 and `cargo test --workspace` passes 231 tests (0 failed, 1 ignored benchmark).
+Verified on Windows 11 (`x86_64-pc-windows-msvc`, `rustc 1.100.1`): `cargo clippy --workspace --all-targets -- -D warnings` exits 0 and `cargo test --workspace` passes 238 tests (0 failed, 1 ignored benchmark).
 
 ```powershell
 cargo clippy --workspace --all-targets -- -D warnings
