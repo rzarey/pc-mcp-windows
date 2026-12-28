@@ -144,11 +144,11 @@ Cargo 工作区（`edition = "2024"`，`rust-version = "1.85"`）包含 8 个 cr
    powershell -NoProfile -ExecutionPolicy Bypass -File scripts\setup-windows-env.ps1 -CheckOnly
    ```
    去掉 `-CheckOnly` 可通过 `winget` 自动安装缺失组件。
-3. 构建并安装到 `%LOCALAPPDATA%\pc\bin\pc.exe`，写入用户 `PATH`、生成 `%APPDATA%\pc\config.toml`，自动备份后注册到 `%USERPROFILE%\.gemini\config\mcp_config.json`，并将官方插件安装到 `%USERPROFILE%\.gemini\config\plugins\pc-mcp`：
+3. 构建并安装到 `%LOCALAPPDATA%\pc\bin\pc.exe`，写入用户 `PATH`、生成 `%APPDATA%\pc\config.toml`，并将 Antigravity Desktop 官方插件（`PC-MCP Control`）安装到 `%USERPROFILE%\.gemini\config\plugins\pc-mcp`：
    ```powershell
    powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install.ps1 -ConfigureAntigravity
    ```
-   常用参数：`-SkipBuild`、`-AntigravityTransport http`、`-Uninstall`。
+   常用参数：`-SkipBuild`、`-RegisterAntigravityMcp`（可选，仅在需要把 `pc-mcp` 工作区工具写入 `mcp_config.json` 时使用）、`-AntigravityTransport http`、`-Uninstall`。
 4. 打包静态 CRT 独立便携版至 `dist\pc-windows-x64\` 与 `dist\pc-windows-x64.zip`：
    ```powershell
    powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package-windows.ps1
@@ -169,7 +169,7 @@ pc install-service
 
 ### 本地客户端（`stdio` 与 Antigravity Desktop 插件，无需 Tailscale）
 
-- Antigravity IDE / Desktop：执行 `scripts\install.ps1 -ConfigureAntigravity` 后重启应用，自动以 `pc.exe stdio` 启动工作区工具，并加载 **PC-MCP Control** 插件（`pc.exe panel`）进行面板控制。
+- Antigravity Desktop：执行 `scripts\install.ps1 -ConfigureAntigravity` 后重启应用，仅加载 **PC-MCP Control** 插件（`pc.exe panel`），避免与 Antigravity 自带本地工具重复。仅在确实需要时传入 `-RegisterAntigravityMcp` 将 `pc.exe stdio` 写入 `mcp_config.json`。
 - Gemini CLI：
   ```powershell
   gemini mcp add pc-mcp "$env:LOCALAPPDATA\pc\bin\pc.exe" stdio

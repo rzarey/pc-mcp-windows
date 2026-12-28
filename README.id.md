@@ -144,11 +144,11 @@ Profil keamanan (`--profile`):
    powershell -NoProfile -ExecutionPolicy Bypass -File scripts\setup-windows-env.ps1 -CheckOnly
    ```
    Hilangkan `-CheckOnly` untuk memasang komponen yang belum ada lewat `winget`.
-3. Build, instal ke `%LOCALAPPDATA%\pc\bin\pc.exe`, perbarui User `PATH`, buat `%APPDATA%\pc\config.toml`, daftarkan `pc-mcp` ke `%USERPROFILE%\.gemini\config\mcp_config.json` (dengan backup otomatis), dan pasang plugin Antigravity Desktop ke `%USERPROFILE%\.gemini\config\plugins\pc-mcp`:
+3. Build, instal ke `%LOCALAPPDATA%\pc\bin\pc.exe`, perbarui User `PATH`, buat `%APPDATA%\pc\config.toml`, dan pasang plugin Antigravity Desktop (`PC-MCP Control`) ke `%USERPROFILE%\.gemini\config\plugins\pc-mcp`:
    ```powershell
    powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install.ps1 -ConfigureAntigravity
    ```
-   Flag opsional: `-SkipBuild`, `-AntigravityTransport http`, `-Uninstall`.
+   Flag opsional: `-SkipBuild`, `-RegisterAntigravityMcp` (opsional jika ingin ikut mendaftarkan tool workspace `pc-mcp` ke `mcp_config.json`), `-AntigravityTransport http`, `-Uninstall`.
 4. Buat paket portabel static-CRT ke `dist\pc-windows-x64\` dan `dist\pc-windows-x64.zip`:
    ```powershell
    powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package-windows.ps1
@@ -169,7 +169,7 @@ pc install-service
 
 ### Klien lokal (`stdio` dan plugin Antigravity Desktop, tanpa Tailscale)
 
-- Antigravity IDE / Desktop: setelah menjalankan `scripts\install.ps1 -ConfigureAntigravity`, restart Antigravity Desktop. Aplikasi akan menjalankan `pc.exe stdio` untuk tool workspace dan memuat plugin **PC-MCP Control** (`pc.exe panel`) untuk kontrol daemon, tunnel, pairing, dan checkpoint langsung di dalam aplikasi.
+- Antigravity Desktop: setelah menjalankan `scripts\install.ps1 -ConfigureAntigravity`, restart Antigravity Desktop untuk memuat plugin **PC-MCP Control** (`pc.exe panel`) tanpa menduplikasi tool lokal bawaan Antigravity. Tambahkan `-RegisterAntigravityMcp` hanya jika Anda tetap ingin mendaftarkan `pc.exe stdio` ke `mcp_config.json`.
 - Gemini CLI:
   ```powershell
   gemini mcp add pc-mcp "$env:LOCALAPPDATA\pc\bin\pc.exe" stdio

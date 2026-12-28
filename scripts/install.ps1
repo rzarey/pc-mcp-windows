@@ -4,8 +4,9 @@
     Install pc.exe for Antigravity IDE on Windows.
 .DESCRIPTION
     PowerShell 5.1 installer. Builds the release binary, copies it under -Prefix,
-    updates the user PATH, writes a starter config, and can register the pc-mcp
-    server in Antigravity's mcp_config.json.
+    updates the user PATH, writes a starter config, and installs the PC-MCP Control
+    plugin for Antigravity Desktop. Pass -RegisterAntigravityMcp only if you also
+    want pc-mcp workspace tools registered in Antigravity's mcp_config.json.
 #>
 [CmdletBinding()]
 param(
@@ -14,6 +15,7 @@ param(
     [switch]$SkipBuild,
     [switch]$Uninstall,
     [switch]$ConfigureAntigravity,
+    [switch]$RegisterAntigravityMcp,
     [ValidateSet('stdio', 'http')]
     [string]$AntigravityTransport = 'stdio',
     [string]$ListenMcp = '127.0.0.1:43871',
@@ -399,8 +401,14 @@ function Invoke-PcWindowsInstall {
     }
 
     if ($ConfigureAntigravity) {
-        Update-AntigravityConfig $binDest
         Install-AntigravityPlugin -RepoRoot $repoRoot -BinPath $binDest
+        if ($RegisterAntigravityMcp) {
+            Update-AntigravityConfig $binDest
+        } else {
+            Write-Action 'Skipped mcp_config.json workspace tool registration (Antigravity already has native local tools; pass -RegisterAntigravityMcp to opt in).'
+        }
+    } elseif ($RegisterAntigravityMcp) {
+        Update-AntigravityConfig $binDest
     }
 }
 

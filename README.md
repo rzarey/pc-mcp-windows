@@ -144,11 +144,11 @@ Security profiles (`--profile`):
    powershell -NoProfile -ExecutionPolicy Bypass -File scripts\setup-windows-env.ps1 -CheckOnly
    ```
    Omit `-CheckOnly` to install missing components via `winget`.
-3. Build, install to `%LOCALAPPDATA%\pc\bin\pc.exe`, update user `PATH`, create `%APPDATA%\pc\config.toml`, register `pc-mcp` in `%USERPROFILE%\.gemini\config\mcp_config.json` (with automatic backup), and install the Antigravity Desktop plugin to `%USERPROFILE%\.gemini\config\plugins\pc-mcp`:
+3. Build, install to `%LOCALAPPDATA%\pc\bin\pc.exe`, update user `PATH`, create `%APPDATA%\pc\config.toml`, and install the Antigravity Desktop plugin (`PC-MCP Control`) to `%USERPROFILE%\.gemini\config\plugins\pc-mcp`:
    ```powershell
    powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install.ps1 -ConfigureAntigravity
    ```
-   Optional flags: `-SkipBuild`, `-AntigravityTransport http`, `-Uninstall`.
+   Optional flags: `-SkipBuild`, `-RegisterAntigravityMcp` (opt-in if you also want `pc-mcp` workspace tools in `mcp_config.json`), `-AntigravityTransport http`, `-Uninstall`.
 4. Build a standalone static-CRT portable package into `dist\pc-windows-x64\` and `dist\pc-windows-x64.zip`:
    ```powershell
    powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package-windows.ps1
@@ -169,7 +169,7 @@ pc install-service
 
 ### Local clients (`stdio` and Antigravity Desktop plugin, no Tailscale required)
 
-- Antigravity IDE / Desktop: after running `scripts\install.ps1 -ConfigureAntigravity`, restart Antigravity Desktop. It launches `pc.exe stdio` for workspace tools and loads the **PC-MCP Control** plugin (`pc.exe panel`) for live daemon, tunnel, pairing, and checkpoint controls inside the app.
+- Antigravity Desktop: after running `scripts\install.ps1 -ConfigureAntigravity`, restart Antigravity Desktop to load the **PC-MCP Control** plugin (`pc.exe panel`) without duplicating Antigravity's built-in local workspace tools. Pass `-RegisterAntigravityMcp` only if you also want `pc.exe stdio` in `mcp_config.json`.
 - Gemini CLI:
   ```powershell
   gemini mcp add pc-mcp "$env:LOCALAPPDATA\pc\bin\pc.exe" stdio
